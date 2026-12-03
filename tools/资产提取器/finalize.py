@@ -25,19 +25,19 @@ for a in d['assets']:
 pack={'id':slug,'name':label,'assets':d['assets']}
 library={'format':'cs2-building-assets','version':1,'packs':[pack]}
 for a in pack['assets']:
- if len(a['rings'])>512:
+ if len(a['rings'])>1000:
   def ringarea(r):return abs(sum(x*v-u*y for (x,y),(u,v) in zip(r,r[1:]+r[:1]))/2)
-  ordered=sorted(a['rings'],key=ringarea,reverse=True);removed=ordered[512:];bound=sum(map(ringarea,removed))
+  ordered=sorted(a['rings'],key=ringarea,reverse=True);removed=ordered[1000:];bound=sum(map(ringarea,removed))
   # Explicitly bounded detail reductions for validated complex assets only.
   detail_limits={'FerrisWheel01':.01,'Pack8-IndustrialSignature06':.002}
   tolerance=max(.1,a['area']*detail_limits.get(a['code'],.0001))
   if bound<=tolerance:
    from shapely.geometry import Polygon
-   a['rings']=ordered[:512];g=Polygon()
+   a['rings']=ordered[:1000];g=Polygon()
    for ring in a['rings']:g=g.symmetric_difference(Polygon(ring))
    a['area']=round(g.area,2)
    next(c for c in d['checks'] if c['code']==a['code'])['exportGeneralization']={'originalRings':len(ordered),'retainedRings':len(a['rings']),'removedTinyRings':len(removed),'areaChangeBoundM2':bound,'allowedAreaChangeM2':tolerance}
- if len(a['rings'])>512 or any(len(r)<3 or len(r)>5000 for r in a['rings']):raise ValueError('轮廓复杂度超过地图支持范围：'+a['code'])
+ if len(a['rings'])>1000 or any(len(r)<3 or len(r)>5000 for r in a['rings']):raise ValueError('轮廓复杂度超过地图支持范围：'+a['code'])
  if not a['height']>0 or any(v<=0 for v in a['lot']):raise ValueError('建筑尺寸无效：'+a['code'])
 (output/(slug+'.cs2assets')).write_text(json.dumps(library,ensure_ascii=False,separators=(',',':')).replace('-0.0,','0,').replace('-0.0]','0]'),encoding='utf-8')
 report=scratch/'预览';report.mkdir(parents=True,exist_ok=True)

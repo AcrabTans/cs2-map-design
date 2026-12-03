@@ -59,6 +59,13 @@ def main():
 
     tests = sorted((SOURCE / 'tests').glob('*.test.mjs'))
     subprocess.run(['node', '--test', *map(str, tests)], cwd=SOURCE, check=True)
+    catalog_script = (
+        "import { BUILTIN_BUILDING_PACKS } from './src/building-asset-data.js'; "
+        "console.log(BUILTIN_BUILDING_PACKS.reduce((total, pack) => total + pack.assets.length, 0));"
+    )
+    projections = int(subprocess.check_output(
+        ['node', '--input-type=module', '-e', catalog_script], cwd=SOURCE, text=True,
+    ))
     target.mkdir(parents=True)
     shutil.copy2(binary, target / 'MapDesign.exe')
     loader = binary.with_name('WebView2Loader.dll')
@@ -76,7 +83,7 @@ def main():
     (target / 'lod').mkdir()
     (target / 'release.json').write_text(json.dumps({
         'version': version, 'platform': 'win32-x64', 'desktop': 'Tauri',
-        'webview2': 'system', 'builtInProjections': 6280,
+        'webview2': 'system', 'builtInProjections': projections,
     }, ensure_ascii=False, indent=2), 'utf-8')
     with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as bundle:
         for path in sorted(target.rglob('*')):

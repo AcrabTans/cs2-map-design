@@ -22,7 +22,7 @@ export function validateBuildingPacks(packs=[]){
    if(++total>20000||!a||typeof a.id!=='string'||!a.id||a.id.length>100||assetIds.has(a.id)||typeof a.name!=='string'||!a.name.trim()||a.name.length>300||typeof a.code!=='string'||a.code.length>300||!buildingAssetTypes.includes(a.type))throw Error('建筑资产名称或分类无效');assetIds.add(a.id);
    if(!Array.isArray(a.lot)||a.lot.length!==2||a.lot.some(v=>!Number.isFinite(v)||v<=0||v>10000)||!Number.isFinite(a.height)||a.height<=0||a.height>2000||!Number.isFinite(a.area)||a.area<=0||a.area>1e8)throw Error('建筑占地或高度无效');
    if(!validPopulationCapacity(a.maxResidents)||!validPopulationCapacity(a.maxEmployees))throw Error('建筑人数上限须为非负整数或留空');
-   if(!Array.isArray(a.rings)||!a.rings.length||a.rings.length>512||a.rings.some(r=>!Array.isArray(r)||r.length<3||r.length>5000||r.some(pt=>!Array.isArray(pt)||pt.length!==2||pt.some(v=>!Number.isFinite(v)||Math.abs(v)>10000))))throw Error('建筑投影轮廓无效');
+   if(!Array.isArray(a.rings)||!a.rings.length||a.rings.length>1000||a.rings.some(r=>!Array.isArray(r)||r.length<3||r.length>5000||r.some(pt=>!Array.isArray(pt)||pt.length!==2||pt.some(v=>!Number.isFinite(v)||Math.abs(v)>10000))))throw Error('建筑投影轮廓无效');
    vertices+=a.rings.reduce((n,r)=>n+r.length,0);if(vertices>2000000)throw Error('建筑资产库数据过大');
   }
  }

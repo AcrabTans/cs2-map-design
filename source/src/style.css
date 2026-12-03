@@ -442,3 +442,54 @@ body.map-fullscreen{overflow:hidden}
 #planWorkspaceLayers small{margin-left:auto;color:#426452}
 .plan-workspace-actions{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:9px}
 .plan-workspace-actions button{font-size:11px;padding:6px;white-space:normal}
+.road-draw-options{display:grid;gap:5px;margin:4px 0 7px}
+.road-draw-options .two-fields{gap:6px}
+.road-draw-options select,.road-draw-options input[type=number]{min-width:0}
+.road-draw-checks{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
+.road-dimensions label{display:grid;gap:3px}
+.road-icon-section{border:1px solid var(--line);border-radius:7px;padding:4px 6px;background:#f8faf7}
+.road-icon-caption{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:22px;color:#31554e}
+.road-icon-caption strong{font-size:11px;white-space:nowrap}
+.road-icon-caption output{font-size:10px;text-align:right;color:#48665c;overflow-wrap:anywhere}
+.road-icon-buttons{display:grid;grid-template-columns:repeat(auto-fill,minmax(33px,1fr));gap:4px;padding-bottom:2px}
+.road-icon-button{min-width:0;height:34px;display:grid;place-items:center;padding:2px;color:#375951;border-color:#dce5de;background:#fff}
+.road-icon-button svg{width:29px;max-width:100%;height:22px;pointer-events:none}
+.road-icon-button[aria-pressed=true]{color:#174c3b;background:#dceee2;border-color:#51977b;box-shadow:inset 0 0 0 1px #51977b}
+.road-icon-button:hover{background:#e7f2eb}
+.right-panel .back-button,.right-panel .back-layer,.right-panel .layer-property-top .back-button{
+ min-height:33px;padding:5px 10px;border:1px solid #abc4b8;border-radius:6px;background:#edf5ef;color:#205747;font-size:12px;font-weight:650
+}
+.right-panel .back-button:hover,.right-panel .back-layer:hover{background:#dbeee2}
+.shape-size-form{display:grid;gap:4px;padding:7px;border:1px solid var(--line);border-radius:6px}
+.right-panel .asset-panel-heading[hidden]{display:none!important}
+.left-scroll,.right-scroll{overflow-y:auto;scrollbar-gutter:stable}
+.layer-property-top #drawLayer{margin:0 0 0 auto;min-height:31px;padding:4px 12px}
+.road-icon-section:has([data-road-setting=template]) .road-icon-buttons{grid-template-columns:repeat(auto-fill,minmax(41px,1fr))}
+.road-icon-section [data-road-setting=template] svg{width:37px;height:27px}
+.road-object-title,.road-property-row,.road-origin,.road-dimension-row{display:flex;align-items:center;gap:6px}
+.road-object-title{justify-content:space-between;margin:5px 0}
+.road-object-title h2{min-width:0;overflow-wrap:anywhere}
+.road-object-title span{font-size:11px;color:#51665f;text-align:right}
+.road-property-row{justify-content:space-between;min-height:28px;margin:2px 0}
+.road-property-row>span{flex:none;white-space:nowrap}
+.road-property-row>input,.road-property-row>select{flex:1;min-width:0;width:0;max-width:64%;margin:0;height:26px;padding:2px 5px}
+.road-property-row input[type=color]{flex:none;width:33px;min-width:33px;padding:1px}
+.road-dimension-row>.road-property-row{flex:1;min-width:0}
+.road-object-icons{display:flex;gap:3px;min-width:0}
+.road-object-icons button{padding:1px;min-width:0;width:25px;height:25px}
+.road-object-icons svg{width:100%;height:100%;pointer-events:none}
+.road-object-icons button[aria-pressed=true]{background:#d9ece1;border-color:#629e84;color:#1a5d47}
+.road-origin{justify-content:space-between;white-space:nowrap;font-size:11px}
+.road-origin button{padding:3px 6px;font-size:11px}
+.road-centerline{font-size:inherit;margin:5px 0}
+.object-list-heading #layerAssetTab{margin-left:auto;padding:3px 7px;font-size:11px}
+.object-list-heading #layerAssetTab[aria-expanded=true]{background:#dceee3;border-color:#8cbaa6}
+.layer-assets-search{width:100%;margin:3px 0 6px}
+.layer-assets-list h3{font-size:11px;margin:7px 0 3px;color:#3c6558}
+.layer-asset-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.layer-asset-cards button{display:grid;gap:2px;text-align:left;min-width:0;padding:4px;line-height:1.3}
+.layer-asset-cards button>span{display:grid;place-items:center;height:55px;overflow:hidden;background:#f1f6f0}
+.layer-asset-cards .asset-thumbnail{width:100%;height:100%}
+.layer-asset-cards strong,.layer-asset-cards small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.layer-asset-cards strong{font-size:11px}
+.layer-asset-cards small{font-size:10px;color:#52665d}

@@ -24,10 +24,18 @@ const mapDataExportSource=(await read('src/map-data-export.js')).replace(/^impor
 const seedTerrainFiles={};if(seed)for(const r of seed.rasters||[]){try{const raw=seedDocument.terrainFiles.get(r.id);if(!raw)continue;seedTerrainFiles[r.id]={sha256:r.source?.sha256,previewFingerprint:terrainFingerprint(r.data),deflated:deflateSync(raw).toString('base64')};}catch{}}
 const projectSeedExtras=seed?'const SEED_FILE_NAME='+JSON.stringify(path.basename(options['--project']).replace(/\.json$/i,'.cs2map'))+';const SEED_TERRAIN_FILES='+JSON.stringify(seedTerrainFiles)+';\n':'';
 const projectFolderSource=(await read('src/project-folder.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
-const buildingAssetData=(await read('src/building-asset-data.js')).replace(/^export /gm,'');
+const parkAssetData=(await read('src/park-adventures-asset-data.js')).replace(/^export /gm,'');
+const buildingAssetData=(await read('src/building-asset-data.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
 const buildingAssetSource=(await read('src/building-assets.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
 const model=(await read('src/model.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
-const editorGeometrySource=(await read('src/editor-geometry.js')).replace(/^export /gm,'');
+const editorGeometrySource=(await read('src/editor-geometry.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
+async function roadModule(file, names){
+ const source=(await read('src/'+file+'.js')).replace(/^export /gm,'');
+ return 'const { '+names+' }=(()=>{\n'+source+'\nreturn { '+names+' };\n})();';
+}
+const roadGeometrySource=await roadModule('road-geometry','ROAD_SHAPES, roadCurveGeometry, roadShape, arcPoint, circleSegmentHits, roadDirection, roadTangent, signedRoadSweep');
+const roadGridSource=await roadModule('road-grid','ROAD_CELL, ROAD_GRID_DEPTH, ROAD_GRID_SIDES, createRoadGridOccupancy, roadCoversCell, roadGridCells, roadGridSides');
+const roadPresetsSource=await roadModule('road-presets','ROAD_CATEGORIES, ROAD_DIRECTIONS, ROAD_STRUCTURES, BUILTIN_ROAD_PRESETS, roadCategory, roadCategoryKey, roadCategoryLayers, roadPresetCatalog, validateRoadPreset, presetRoadAttributes');
 const municipalFacilitiesSource=(await read('src/municipal-facilities.js')).replace(/^export /gm,'');
 const planningSource=(await read('src/planning.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
 const masterPlanSource=(await read('src/master-plan.js')).replace(/^import .*?;\r?\n/gm,'').replace(/^export /gm,'');
@@ -60,8 +68,12 @@ let html=await read('src/index.html');
 let terrainCorrection=null;try{terrainCorrection=JSON.parse(await read('config/terrain-source-correction.json'));}catch(error){if(error.code!=='ENOENT')throw error;}
 const terrainCorrectionScript=seed&&terrainCorrection?'const TERRAIN_CORRECTION='+JSON.stringify(terrainCorrection)+';\n':'';
 const seedScript=seed?`const SEED_PROJECT=${JSON.stringify(seed).replaceAll('<','\\u003c')};\n`:'';
-html=html.replace('<link rel="stylesheet" href="style.css">',`<style>${await read('src/style.css')}</style>`).replace('<script type="module" src="app.js"></script>',()=>`<script type="module">const BASEMAPS=${JSON.stringify(images)};\nconst THREE_SOURCE=${threeSource};\n${seedScript}${projectSeedExtras}${terrainCorrectionScript}${buildingAssetData}
+html=html.replace('<link rel="stylesheet" href="style.css">',`<style>${await read('src/style.css')}</style>`).replace('<script type="module" src="app.js"></script>',()=>`<script type="module">const BASEMAPS=${JSON.stringify(images)};\nconst THREE_SOURCE=${threeSource};\n${seedScript}${projectSeedExtras}${terrainCorrectionScript}${parkAssetData}
+${buildingAssetData}
 ${tauriBridge}\n${desktopRuntime}\n${buildingAssetSource}
+${roadGeometrySource}
+${roadGridSource}
+${roadPresetsSource}
 ${editorGeometrySource}\n${municipalFacilitiesSource}\n${model}\n${archiveSource}\n${projectFileSource}\n${projectFolderSource}\n${planningSource}\n${masterPlanSource}\n${localBuildingRules}\n${localPlanSource}\n${cartoRoadChainsSource}\n${cartoExportSource}\n${networkDisplaySource}\n${networkCrossingsSource}\n${editPerformanceSource}\n${terrain}\n${terrainContourSource}\n${mapDataExportSource}\n${carto}\n${fileStore}\n${namingSource}\n${meshoptSource}\n${cokSource}\n${cokLodSource}\n${extractorSource}\n${modCatalogSource}\n${extractorPanelSource}\n${lodGlbSource}\n${view3dSource}\n${app}</script>`);
 const output=path.resolve(root,options['--output']||'../index.html');
 await mkdir(path.dirname(output),{recursive:true});

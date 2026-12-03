@@ -127,7 +127,7 @@ impl Context {
             match (a.kind)(h,shape) {
                 3 => {
                     let holes = (a.holes)(h,shape);
-                    if holes < 0 || output.len() + holes as usize + 1 > 512 { return Err("轮廓数量超过地图限制".into()); }
+                    if holes < 0 || output.len() + holes as usize + 1 > 1000 { return Err("轮廓数量超过地图限制".into()); }
                     for index in -1..holes {
                         let ring = if index == -1 {(a.outer)(h,shape)} else {(a.hole)(h,shape,index)};
                         if ring.is_null() { return Err("读取建筑轮廓失败".into()); }
@@ -148,7 +148,7 @@ impl Context {
                 }
                 6 => {
                     let count=(a.parts)(h,shape);
-                    if !(1..=512).contains(&count) { return Err("建筑轮廓数量无效".into()); }
+                    if !(1..=1000).contains(&count) { return Err("建筑轮廓数量无效".into()); }
                     for i in 0..count {
                         let part=(a.part)(h,shape,i);
                         if part.is_null() { return Err("读取建筑轮廓失败".into()); }

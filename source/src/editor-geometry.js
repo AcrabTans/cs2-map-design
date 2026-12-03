@@ -1,5 +1,8 @@
+import { ROAD_SHAPES, roadCurveGeometry, roadShape } from './road-geometry.js';
+
 export const EDITOR_SHAPES = {
   line: { name: '直线', steps: ['起点', '终点'] },
+  ...ROAD_SHAPES,
   rectangle: { name: '矩形', steps: ['第一个角', '对角'] },
   square: { name: '正方形', steps: ['第一个角', '对角方向与边长'] },
   triangle: { name: '正三角形', steps: ['中心', '顶点'] },
@@ -9,7 +12,95 @@ export const EDITOR_SHAPES = {
   ellipse: { name: '椭圆', steps: ['中心', '长轴端点', '短轴宽度'] },
 };
 
-export function editorShape(type, controls, closedArea) {
+const edgeSteps = {
+  circle: ['圆周起点','直径另一端'],
+  semicircle: ['直径起点','直径另一端','弧线朝向'],
+  ellipse: ['长轴起点','长轴另一端','短轴宽度'],
+  triangle: ['第一个顶点','相邻顶点'],
+  hexagon: ['第一个顶点','相邻顶点'],
+  'road-arc': ['弧线起点','终点','弯向'],
+};
+export const editorDrawingSteps = type => edgeSteps[type] ?? EDITOR_SHAPES[type].steps;
+
+export function editorShapeFromEdge(type, controls, closedArea, options = {}) {
+  if(type==='road-curve'&&controls.length===3&&options.endTangent){
+    const [start,control,end]=controls,[tx,ty]=options.endTangent;
+    const length=Math.hypot(tx,ty),ux=tx/length,uy=ty/length;
+    const back=Math.max(1,(end[0]-control[0])*ux+(end[1]-control[1])*uy);
+    return editorShape(type,[start,[end[0]-ux*back,end[1]-uy*back],end],closedArea,options);
+  }
+  if (!edgeSteps[type]) return editorShape(type, controls, closedArea, options);
+  if (controls.length !== edgeSteps[type].length) return null;
+  const [start, end, side] = controls;
+  const dx = end[0]-start[0], dy = end[1]-start[1], chord = Math.hypot(dx,dy);
+  if (chord < 1) return null;
+  const mid = [(start[0]+end[0])/2,(start[1]+end[1])/2];
+  const normal = [-dy/chord,dx/chord];
+  const shifted = offset => [mid[0]+normal[0]*offset,mid[1]+normal[1]*offset];
+  if (type==='road-arc') {
+    const h = (side[0]-mid[0])*normal[0]+(side[1]-mid[1])*normal[1];
+    const half = chord/2;
+    let sweep = options.sweep, rise = h;
+    if(sweep==null&&options.radius==null&&options.endTangent){
+      const [tx,ty]=options.endTangent,length=Math.hypot(tx,ty);
+      const nx=-ty/length,ny=tx/length,offset=chord**2/(-2*(nx*dx+ny*dy));
+      if(Number.isFinite(offset)&&Math.abs(offset)<=8*chord){
+        const center=[end[0]+nx*offset,end[1]+ny*offset];
+        const a=[start[0]-center[0],start[1]-center[1]],b=[end[0]-center[0],end[1]-center[1]];
+        sweep=Math.atan2(a[0]*b[1]-a[1]*b[0],a[0]*b[0]+a[1]*b[1]);
+        if(Math.abs(h)>half)sweep-=Math.sign(sweep)*2*Math.PI;
+        const shape=editorShape(type,[center,start,end],closedArea,{sweep});
+        if(shape)return shape;
+        sweep=null;
+      }
+    }
+    if (sweep != null) rise = -Math.sign(sweep)*half*Math.tan(Math.abs(sweep)/4);
+    else if (options.radius != null) {
+      if (options.radius<half-1e-6) return null;
+      const fromCenter = Math.sqrt(Math.max(0,options.radius**2-half**2));
+      rise = (Math.sign(h)||1)*(Math.abs(h)>half?options.radius+fromCenter:half**2/(options.radius+fromCenter));
+    }
+    if (Math.abs(rise)<.01) return null;
+    sweep ??= -4*Math.atan(rise/half);
+    const center=shifted((rise-half**2/rise)/2);
+    return editorShape(type,[center,start,end],closedArea,{sweep});
+  }
+  if (type==='triangle'||type==='hexagon') {
+    const count=type==='triangle'?3:6;
+    return editorShape(type,[shifted(chord/(2*Math.tan(Math.PI/count))),start],closedArea);
+  }
+  return editorShape(type,side?[mid,start,side]:[mid,start],closedArea);
+}
+
+export function editorShapeDimensions(type, controls) {
+  const [a,b,c]=controls;
+  const width=Math.abs(b[0]-a[0]),height=Math.abs(b[1]-a[1]),radius=Math.hypot(width,height);
+  if (type==='rectangle') return [['横边',width],['纵边',height]];
+  if (type==='square') return [['边长',width]];
+  if (type==='triangle'||type==='hexagon') return [['边长',radius*(type==='triangle'?Math.sqrt(3):1)]];
+  if (type==='ellipse') return [['长轴',2*radius],['短轴',2*Math.hypot(c[0]-a[0],c[1]-a[1])]];
+  if (['circle','semicircle','road-arc'].includes(type)) return [['半径',radius]];
+  return [];
+}
+
+export function resizeEditorDimensions(type, controls, pin, values, closedArea, options) {
+  const original=editorShapeDimensions(type,controls).map(([,size])=>size);
+  if(!original.length||values.length!==original.length||values.some(n=>!Number.isFinite(n)||n<1))return null;
+  if(type==='ellipse'&&values[1]>values[0])return null;
+  const sx=values[0]/original[0],sy=values.length>1?values[1]/original[1]:sx;
+  // Ellipse axes need not align with the map. Work in that shape's own basis.
+  const dx=controls[1][0]-controls[0][0],dy=controls[1][1]-controls[0][1],r=Math.hypot(dx,dy);
+  const ux=type==='ellipse'?dx/r:1,uy=type==='ellipse'?dy/r:0;
+  const scaled=controls.map(([x,y])=>{
+    const a=((x-pin[0])*ux+(y-pin[1])*uy)*sx;
+    const b=(-(x-pin[0])*uy+(y-pin[1])*ux)*sy;
+    return [pin[0]+ux*a-uy*b,pin[1]+uy*a+ux*b];
+  });
+  return editorShape(type,scaled,closedArea,options);
+}
+
+export function editorShape(type, controls, closedArea, options) {
+  if (roadShape(type)) return closedArea ? null : roadCurveGeometry(type, controls, options);
   const definition = Object.hasOwn(EDITOR_SHAPES, type) ? EDITOR_SHAPES[type] : null;
   if (!definition || controls.length !== definition.steps.length) return null;
   const [origin, end, side] = controls;

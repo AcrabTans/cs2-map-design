@@ -6,7 +6,7 @@ import {parseBinaryPrefab} from './binary-prefab.mjs';
 export function companionPrefabs(source){
  const suffix=path.basename(source).replace(/^Blob_/,'');
  return ['Prefabs_'+suffix,...(path.basename(source)==='Blob.cok'?['Prefabs.cok']:[])]
-  .map(name=>path.join(path.dirname(source),name)).filter(file=>file!==source&&fs.existsSync(file));
+  .map(name=>path.join(path.dirname(source),name)).filter(file=>file!==source&&fs.statSync(file,{throwIfNoEntry:false})?.size>0);
 }
 
 export const prefabItems=value=>value?.$rcontent||[];
@@ -16,7 +16,7 @@ export const isSurfaceUpgrade=prefab=>!prefabItems(prefab.m_Meshes).length&&pref
 
 export function readChineseNames(archives,localeFile){
  const titles=new Map();
- const locale=localeFile&&fs.existsSync(localeFile)?openCok(localeFile):null;
+ const locale=localeFile&&fs.statSync(localeFile,{throwIfNoEntry:false})?.size>0?openCok(localeFile):null;
  try{
   for(const archive of [...archives,...(locale?[locale]:[])])for(const entry of archive.entries.values()){
    if(!entry.name.endsWith('.loc')||(archive===locale&&!/zh-HANS/.test(entry.name)))continue;

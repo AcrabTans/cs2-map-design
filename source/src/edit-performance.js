@@ -38,15 +38,19 @@ export function createRoadSegmentIndex(roads,cellSize=256){
    }
   }
  }
- return {nearest(point,radius){
+ function nearby(point,radius){
   const nearby=new Set();
   for(let x=Math.floor((point[0]-radius)/cellSize);x<=Math.floor((point[0]+radius)/cellSize);x++){
    for(let y=Math.floor((point[1]-radius)/cellSize);y<=Math.floor((point[1]+radius)/cellSize);y++){
     for(const segment of cells.get(x+':'+y)||[])nearby.add(segment);
    }
   }
+  return nearby;
+ }
+ return {nearby,nearest(point,radius,accept=()=>true){
   let best=null,limit=radius;
-  for(const {feature,partIndex,index,a,b}of nearby){
+  for(const {feature,partIndex,index,a,b}of nearby(point,radius)){
+   if(!accept(feature))continue;
    const hit=segmentProjection(point,a,b);
    if(hit.distance<limit){best={...hit,feature,partIndex,index};limit=hit.distance;}
   }

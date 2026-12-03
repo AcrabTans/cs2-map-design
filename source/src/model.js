@@ -170,7 +170,7 @@ export function roadStyleColors(color){
 }
 export function editorDefaults(){
  const keys=[...GROUPS.flatMap(([g])=>layerKeysForGroup(g)),'building','road:bus'];
- return {municipalVisibility:Object.fromEntries(MUNICIPAL_TYPES.map(([id])=>[id,id!=='traffic-lights'])),visibilityDefaultsVersion:1,origins:{carto:true,planning:true},lockCarto:true,referenceAlign:false,geometryGuides:true,showBuiltPlanning:false,groups:Object.fromEntries(GROUPS.map(([k])=>[k,k!=='zoning'])),groupLabels:Object.fromEntries(GROUPS.map(([k])=>[k,k==='reference'])),layers:Object.fromEntries(keys.map(k=>[k,{visible:!['terrain:landwater','terrain:topographic','building:municipal'].includes(k),locked:false,manual:true,ai:true,labelsVisible:k==='reference:point'}])),roadStyles:Object.fromEntries(ROADS.map(r=>[r.id,{...roadStyleColors(r.color),width:r.width,corridor:r.corridor}])),structures:{ground:true,elevated:true,bridge:true,tunnel:true},simpleTerrain:{landColor:'#d8edcf',waterColor:'#66b8e5',opacity:100},topographicTerrain:{seaLevel:null,opacity:100},networkOutlines:false,networkStyleVersion:2,widthMode:'actual',railSegment:24,routeWidth:2,pngSize:4096,labelSize:11};
+ return {municipalVisibility:Object.fromEntries(MUNICIPAL_TYPES.map(([id])=>[id,id!=='traffic-lights'])),visibilityDefaultsVersion:1,origins:{carto:true,planning:true},lockCarto:true,referenceAlign:false,geometryGuides:true,roadGrid:true,showBuiltPlanning:false,groups:Object.fromEntries(GROUPS.map(([k])=>[k,k!=='zoning'])),groupLabels:Object.fromEntries(GROUPS.map(([k])=>[k,k==='reference'])),layers:Object.fromEntries(keys.map(k=>[k,{visible:!['terrain:landwater','terrain:topographic','building:municipal'].includes(k),locked:false,manual:true,ai:true,labelsVisible:k==='reference:point'}])),roadStyles:Object.fromEntries(ROADS.map(r=>[r.id,{...roadStyleColors(r.color),width:r.width,corridor:r.corridor}])),structures:{ground:true,elevated:true,bridge:true,tunnel:true},simpleTerrain:{landColor:'#d8edcf',waterColor:'#66b8e5',opacity:100},topographicTerrain:{seaLevel:null,opacity:100},networkOutlines:false,networkStyleVersion:2,widthMode:'actual',railSegment:24,routeWidth:2,pngSize:4096,labelSize:11};
 }
 export const editorSettings=p=>p.settings.editor||editorDefaults();
 export function isTrafficLight(f){
@@ -243,11 +243,17 @@ export function validateEditorProject(clean,data){
   if(f.attributes!==undefined&&(!f.attributes||typeof f.attributes!=='object'||Array.isArray(f.attributes)||Object.keys(f.attributes).length>100||Object.entries(f.attributes).some(([k,v])=>k.length>100||!['string','number','boolean'].includes(typeof v)&&v!==null||typeof v==='string'&&v.length>20000||typeof v==='number'&&!Number.isFinite(v))))throw Error('对象扩展属性无效');
   if(f.kind==='route'&&!['bus','metro','train','water','air','other'].includes(f.type))throw Error('交通线路分类无效');
   if(f.kind==='road'&&f.geometryType!==undefined&&!['line','polygon'].includes(f.geometryType))throw Error('路网几何类型无效');
+  if(f.zoningSide!==undefined&&(f.kind!=='road'||!['both','left','right','none'].includes(f.zoningSide)))throw Error('道路分区格侧向无效');
   if(f.shape!==undefined){
    const shape=f.shape,polygon=isPolygonFeature(f);
    if(!shape||!Object.hasOwn(EDITOR_SHAPES,shape.type)||!Array.isArray(shape.controls)||
      !shape.controls.every(p=>Array.isArray(p)&&p.length===2&&p.every(n=>Number.isFinite(n)&&n>=0&&n<=data.mapSize))||
-     (!polygon&&f.kind!=='road')||f.assetPlacement||polygon&&shape.type==='line'||!editorShape(shape.type,shape.controls,polygon))throw Error('基础图形控制点无效');
+     (!polygon&&f.kind!=='road')||f.assetPlacement||polygon&&shape.type==='line')throw Error('基础图形控制点无效');
+   if(shape.sweep!==undefined&&(shape.type!=='road-arc'||!Number.isFinite(shape.sweep)||Math.abs(shape.sweep)>Math.PI*2))throw Error('道路弧线角度无效');
+   if(shape.tangents!==undefined&&(shape.type!=='road-spline'||!Array.isArray(shape.tangents)||
+     shape.tangents.length!==shape.controls.length||!shape.tangents.every(v=>v===null||Array.isArray(v)&&v.length===2&&v.every(n=>Number.isFinite(n)&&Math.abs(n)<=data.mapSize*3))))throw Error('道路切线无效');
+   const geometry=editorShape(shape.type,shape.controls,polygon,shape);
+   if(!geometry||shape.type.startsWith('road-')&&!geometry.points.every(p=>p.every(n=>Number.isFinite(n)&&n>=0&&n<=data.mapSize)))throw Error('基础图形控制点无效');
   }
   for(const key of ['additionalParts','outlineParts'])if(f[key]!==undefined){if(!Array.isArray(f[key])||f[key].length>1000||f[key].some(ps=>!Array.isArray(ps)||ps.length<3||ps.length>5000||ps.some(p=>!Array.isArray(p)||p.length!==2||p.some(n=>!Number.isFinite(n)||n<0||n>data.mapSize))))throw Error('Carto 多段轮廓无效');}
   for(const key of ['outlineAttributes','poiAttributes'])if(f[key]!==undefined){const a=f[key];if(!a||typeof a!=='object'||Array.isArray(a)||Object.keys(a).length>100||Object.entries(a).some(([k,v])=>k.length>100||v!==null&&!['string','number','boolean'].includes(typeof v)||typeof v==='number'&&!Number.isFinite(v)||typeof v==='string'&&v.length>20000))throw Error('Carto 附加属性无效');}
@@ -291,6 +297,9 @@ export function validateEditorProject(clean,data){
   if(typeof src.lockCarto==='boolean')e.lockCarto=src.lockCarto;
   if(typeof src.referenceAlign==='boolean')e.referenceAlign=src.referenceAlign;
   if(typeof src.geometryGuides==='boolean')e.geometryGuides=src.geometryGuides;
+  if(typeof src.roadGrid==='boolean')e.roadGrid=src.roadGrid;
+  if(typeof src.roadConnectSnap==='boolean')e.roadConnectSnap=src.roadConnectSnap;
+  if(typeof src.showShapeCenters==='boolean')e.showShapeCenters=src.showShapeCenters;
   for(const [id,,,,previous] of MUNICIPAL_TYPES){
    const visible=src.municipalVisibility?.[id]??src.municipalVisibility?.[previous];
    if(typeof visible==='boolean')e.municipalVisibility[id]=visible;
@@ -331,7 +340,7 @@ export function prepareEditor(project){
  // Correct the physical extent while keeping every object aligned to its basemap.
  if(p.mapSize!==SIZE){
   const ratio=SIZE/p.mapSize;
-  for(const f of p.features){f.points=f.points.map(point=>point.map(value=>value*ratio));for(const key of ['additionalParts','outlineParts'])if(f[key])f[key]=f[key].map(ps=>ps.map(point=>point.map(value=>value*ratio)));if(f.shape)f.shape.controls=f.shape.controls.map(point=>point.map(value=>value*ratio));if(f.poi)f.poi=f.poi.map(value=>value*ratio);}
+  for(const f of p.features){f.points=f.points.map(point=>point.map(value=>value*ratio));for(const key of ['additionalParts','outlineParts'])if(f[key])f[key]=f[key].map(ps=>ps.map(point=>point.map(value=>value*ratio)));if(f.shape){f.shape.controls=f.shape.controls.map(point=>point.map(value=>value*ratio));if(f.shape.tangents)f.shape.tangents=f.shape.tangents.map(v=>v?.map(value=>value*ratio)??null);}if(f.poi)f.poi=f.poi.map(value=>value*ratio);}
   for(const interchange of p.proposal?.interchanges||[])interchange.centre=interchange.centre.map(value=>value*ratio);
   p.mapSize=SIZE;
  }

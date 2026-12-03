@@ -22,7 +22,10 @@ import {packMapData,readExportTerrain} from './map-data-export.js';
 import {packProject,packTauriProject,unpackProject,ProjectFileWriter,chooseProjectSaveTarget,fromBase64} from './project-file.js';
 import {createEditScheduler,createSnapIndex,createRoadSegmentIndex,createCrossingCache,createFeatureViewportIndex} from './edit-performance.js';
 import {networkDisplay,mapScrollAxis,createViewportScheduler,wheelZoomFactor} from './network-display.js';
-import {EDITOR_SHAPES,editorShape,geometryInsideEditorBox,findEditorReference} from './editor-geometry.js';
+import {EDITOR_SHAPES,editorShape,editorShapeFromEdge,editorDrawingSteps,editorShapeDimensions,resizeEditorDimensions,geometryInsideEditorBox,findEditorReference} from './editor-geometry.js';
+import {circleSegmentHits,roadDirection,roadShape,roadTangent,signedRoadSweep} from './road-geometry.js';
+import {ROAD_CELL,ROAD_GRID_DEPTH,ROAD_GRID_SIDES,createRoadGridOccupancy,roadCoversCell,roadGridCells,roadGridSides} from './road-grid.js';
+import {ROAD_CATEGORIES,ROAD_DIRECTIONS,ROAD_STRUCTURES,BUILTIN_ROAD_PRESETS,roadCategory,roadCategoryKey,roadCategoryLayers,roadPresetCatalog,validateRoadPreset,presetRoadAttributes} from './road-presets.js';
 import {municipalMarkerStyle} from './municipal-facilities.js';
 import {roadStackLevel,isStreetRoad,buildNetworkCrossings,junctionSectors,roadFlatEnds,crossingRelation} from './network-crossings.js';
 import {SIZE,ROADS,ZONES,MUNICIPAL_TYPES,municipalClass,municipalVisible,defaultLayerColor,featureDisplayColor,roadStyleColors,zoneInfo,roadInfo,distance,length,area,nearestGeometryEdge,geometryParts,insertGeometryNodes,initialProject,validateProject,isPolygonFeature,interiorPoint,GROUPS,BLOCK_CLASSES,BUILDINGS,blockClass,classInfo,featureSource,layerKey,visibleInEditor,labelsVisibleInEditor,originForFeature,lockedInEditor,prepareEditor,correctionCopy,validateInterchangeBounds,containedGeometry,buildingCategory,groupForLayer,layerKeysForGroup,CARTO_FIELDS,fieldsForLayer} from './model.js';
@@ -35,16 +38,41 @@ import {generateLocalPlan,suggestLocalUses,localConnectionDefaults,maxManualLoca
 import {projectBackup} from './file-store.js';
 const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg',KEY='island-planner-v1';
 let project=initialProject(),history=[],future=[],selected=null,selectedNode=null,tool='select',roadType='arterial',zoneType='mid-res',draft=[],hover=null,snapPoint=null,space=false,drag=null,suppressClick=false,toastTimer,saveTimer;
-let selectedGroup=null,drawingShape='free';
+let selectedGroup=null,drawingShape='free',shapePin=null,drawingPress=null;
 let referenceTargets=null,referenceFeedback=null;
 const expandedGroups=new Set(),closedAssetGroups=new Set(['dlc','official','third-party']);
 let municipalExpanded=false,activeMunicipalClass=null,snapIndex=null,assetSnapIndex=null,roadSegmentIndex=null;
-let roadSnap=null;
+let roadSnap=null,roadFeedback=null,roadGridScene=null;
+const roadDrawing={template:null,structure:'ground',side:'both',alignment:'angle',endTangent:false,cellSnap:true,length:null,radius:null,sweep:null};
+const roadAlignmentChoices=[['angle','自由 · 临近直角或 45° 时吸附'],['parallel','平行已有道路'],
+ ['perpendicular','垂直已有道路'],['tangent','沿已有道路切线'],['block','平行街坊 · 两侧各 6 格']];
+const roadSymbols={
+ free:'M3 18L11 6L18 15L27 7',line:'M3 18L27 5',
+ 'road-curve':'M3 18Q14 -5 27 18','road-spline':'M3 17C9 -2 14 2 17 11S22 23 27 6',
+ 'road-arc':'M3 18A19 19 0 0 1 27 5',circle:'M25 11A10 9 0 1 1 5 11A10 9 0 1 1 25 11',
+ semicircle:'M4 16A11 11 0 0 1 26 16Z',ellipse:'M27 11A12 7 0 1 1 3 11A12 7 0 1 1 27 11',
+ rectangle:'M4 5H26V17H4Z',square:'M7 3H23V19H7Z',triangle:'M15 3L26 19H4Z',hexagon:'M8 3H22L27 11L22 19H8L3 11Z',
+ ground:'M3 15H27M7 12H23',elevated:'M3 6H27M8 6V18M22 6V18M3 18H27',
+ bridge:'M2 6H28M5 17Q15 0 25 17M3 17H8M22 17H27',tunnel:'M2 6H28M8 18V14A7 7 0 0 1 22 14V18',
+ off:'M8 11H22M15 4V18M3 11H4M26 11H27',
+ angle:'M4 18H27M4 18L19 3M13 18Q13 14 10 12',
+ parallel:'M4 8H26M4 15H26',perpendicular:'M4 17H26M15 4V17M15 12H20V17',
+ tangent:'M3 17Q12 5 25 9M9 13L26 3',block:'M3 4H27M3 18H27M9 5V17M15 5V17M21 5V17',
+};
+const roadPresetStorage='map-design-road-presets-v1';
+let customRoadPresets=[];
+try{
+ const saved=JSON.parse(localStorage.getItem(roadPresetStorage)||'[]');
+ if(Array.isArray(saved))customRoadPresets=saved.map(validateRoadPreset);
+}catch{}
+const lastRoadPresets=new Map();
 const draftRoadConnections=new WeakMap();
+const draftBlockDirections=new WeakMap();
 const renderCrossingCache=createCrossingCache(buildNetworkCrossings);
-function invalidateEditGeometry(){snapIndex=null;assetSnapIndex=null;roadSegmentIndex=null;referenceTargets=null;renderCrossingCache.invalidate();}
+function invalidateEditGeometry(){snapIndex=null;assetSnapIndex=null;roadSegmentIndex=null;referenceTargets=null;roadGridScene=null;renderCrossingCache.invalidate();}
 let networkJunctions=[],networkMaskBounds={x:0,y:0,width:SIZE,height:SIZE};
 let assetCatalogQuery='',assetCatalogCategory='all',assetCatalogIndex=0;
+const expandedLayerAssets=new Set();
 const assetCount=new Intl.NumberFormat('zh-CN');
 let assetPanelMode='properties',assetPackId=null,assetSelection=null,assetHover=null,assetRepeat=true;
 let activeLayer={key:'road:arterial',source:'manual'},districtLevel='large',buildingType='education',buildingLevel='基层',buildingGeometry='polygon',zoneClass='residential',scopeId='',listQuery='',exporting=false;
@@ -181,7 +209,7 @@ function installProject(doc){
  projectFolderContext=doc.folderContext||null;
  terrainFiles=new Map();topographicCache=null;for(const r of doc.project.rasters){const raw=doc.terrainFiles?.get(r.id);if(raw&&!repaired.changedIds.includes(r.id))terrainFiles.set(r.id+':'+terrainFingerprint(r.data),raw);}
  openedBaseImages=doc.baseImages||{};projectWriter=doc.writer||new ProjectFileWriter();currentFileName=doc.fileName||safeProjectName();projectDirty=!!(doc.isNew||doc.isRecovered);assetCacheKey=crypto.randomUUID();editRevision++;history=[];future=[];selected=null;selectedNode=null;scopeId='';draft=[];listQuery='';
- selectedGroup=null;activeMunicipalClass=null;drawingShape='free';const w=doc.workspace||{};activeLayer={key:typeof w.activeLayer==='string'&&(project.settings.editor.layers[w.activeLayer]||GROUPS.some(([g])=>g===w.activeLayer))?w.activeLayer:'area',source:'manual'};expandedGroups.clear();for(const key of w.expandedGroups||[])if(GROUPS.some(([g])=>g===key)){expandedGroups.clear();expandedGroups.add(key);break;}
+ selectedGroup=null;activeMunicipalClass=null;drawingShape='free';resetRoadSpec();const w=doc.workspace||{};activeLayer={key:typeof w.activeLayer==='string'&&(project.settings.editor.layers[w.activeLayer]||roadCategory(w.activeLayer)||GROUPS.some(([g])=>g===w.activeLayer))?roadCategoryKey(w.activeLayer):'area',source:'manual'};if(roadCategory(activeLayer.key))drawingShape='line';expandedGroups.clear();for(const key of w.expandedGroups||[])if(GROUPS.some(([g])=>g===key)){expandedGroups.clear();expandedGroups.add(key);break;}
  if(w.view&&Number.isFinite(w.view.cx)&&Number.isFinite(w.view.cy)&&Number.isFinite(w.view.zoom)&&w.view.zoom>=.5&&w.view.zoom<=35)view={cx:w.view.cx,cy:w.view.cy,scale:fitScale*w.view.zoom};else fitView();
  setTool('select',{redraw:false});buildLayers();syncUI();render();renderProperties();updateUndo();updateSaveStatus();if($('projectDialog').open)$('projectDialog').close();if($('unsavedDialog').open)$('unsavedDialog').close();pendingProject=null;
  if(window.mapDesktop&&!doc.isRecovered)clearDesktopDraft().catch(()=>toast('无法删除上一个工程的恢复草稿'));
@@ -310,7 +338,17 @@ function renderRoadNetwork(roads){
 function networkCrossingFields(f,disabled){
  const counts={connected:0,above:0,below:0};
  for(const junction of networkJunctions.filter(n=>n.roads.some(r=>r.id===f.id))){const relations=new Set(junction.roads.filter(r=>r.id!==f.id).map(r=>crossingRelation(f,r)));for(const key of Object.keys(counts))if(relations.has(key))counts[key]++;}
- return `<label class="field-label" for="editStackLevel">交叉层级</label><input id="editStackLevel" type="number" min="-20" max="20" step="1" placeholder="自动：${roadStackLevel({...f,stackLevel:undefined})}" value="${f.stackLevel??''}" ${disabled}><p class="muted network-crossing-hint">留空按结构：地下 −1、地面 0、高架／桥梁 1。数字越大越在上层；同层公路按平交显示。局部变层时分段绘制。</p><p class="muted">当前可见交叉：平交 ${counts.connected} 处 · 上跨 ${counts.above} 处 · 下穿 ${counts.below} 处</p>`;
+ const auto=roadStackLevel({...f,stackLevel:undefined}),level=f.stackLevel??auto;
+ const choices=[
+  ['',f.stackLevel===undefined?'按结构自动 · 当前 '+auto:'恢复按结构自动','M5 17L14 4L24 17M9 12H21'],
+  ['-1','地下层 · −1','M4 7H26M9 16H21M15 17V10'],
+  ['0','地面层 · 0','M3 11H27M15 5V17'],
+  ['1','高架层 · +1','M4 16H26M9 7H21M15 6V13'],
+  [String(Math.max(-20,level-1)),'降低一层 · 当前 '+level,'M8 8L15 15L22 8'],
+  [String(Math.min(20,level+1)),'升高一层 · 当前 '+level,'M8 14L15 7L22 14'],
+ ];
+ return `<div class="road-property-row"><span>交叉层级</span><div class="road-object-icons" title="平交 ${counts.connected} · 上跨 ${counts.above} · 下穿 ${counts.below}">${choices.map(([value,title,path],i)=>
+  `<button type="button" data-road-object="level" data-value="${value}" aria-label="${title}" title="${title}" aria-pressed="${i<4&&value===String(f.stackLevel??'')}" ${disabled}>${roadToolIcon(path)}</button>`).join('')}</div></div>`;
 }
 function getSelected(){return project.features.find(f=>f.id===selected)}
 function getSelectedFeatures(){
@@ -323,13 +361,139 @@ function placeAgainstReference(point,event){
  referenceFeedback=null;
  const snap=project.settings.snap,align=project.settings.editor.referenceAlign;
  if(event.shiftKey||!snap&&!align)return null;
- referenceTargets??=project.features.filter(f=>f.kind==='reference'&&featureVisible(f));
+ referenceTargets??=project.features.filter(featureVisible).flatMap(f=>f.kind==='reference'?[f]:
+  project.settings.editor.showShapeCenters===false?[]:shapeCenters(f).map(({point})=>({id:f.id,points:[point]})));
  referenceFeedback=findEditorReference(point,referenceTargets,{snap,align,radius:10/view.scale,exclude:drag?.id});
  return referenceFeedback?.point||null;
 }
+function shapeCenters(f){
+ if(!f.shape||!['circle','semicircle','ellipse','road-arc'].includes(f.shape.type))return [];
+ return editorShape(f.shape.type,f.shape.controls,isPolygonFeature(f),f.shape)?.markers||[];
+}
+function getRoadSegmentIndex(){
+ if(!roadSegmentIndex){
+  const roads=project.features.filter(f=>f.kind==='road'&&f.geometryType!=='polygon'&&featureVisible(f));
+  roadSegmentIndex=createRoadSegmentIndex(roads);
+ }
+ return roadSegmentIndex;
+}
+function roadDraftSpec(){
+ const style=project.settings.editor.roadStyles[roadType],template=roadDrawing.template;
+ const width=template?.width??style.width;
+ const attributes=template&&presetRoadAttributes(template);
+ return {kind:'road',type:roadType,width,corridor:template?.corridor??style.corridor,structure:roadDrawing.structure,
+  zoningSide:roadDrawing.side,...(attributes?{attributes:{...attributes}}:{})};
+}
+function resetRoadSpec(){
+ Object.assign(roadDrawing,{template:null,structure:'ground',side:'both',length:null,radius:null,sweep:null});
+}
+function constrainRoadDraft(point,event){
+ const spec=roadDraftSpec(),stage=draft.length,mode=drawingShape,settings=project.settings;
+ const arc=mode==='road-arc',curve=mode==='road-curve';
+ const connect=arc?stage<2:!curve||stage!==1;
+ const chord=arc&&stage===1&&roadDrawing.radius!==null&&roadDrawing.sweep!==null
+  ?2*roadDrawing.radius*Math.sin(Math.abs(roadDrawing.sweep)/2):null;
+ const radius=Math.min(12/view.scale,36),index=getRoadSegmentIndex();
+ const match=f=>(isStreetRoad(spec)?isStreetRoad(f):spec.type===f.type)&&roadStackLevel(f)===roadStackLevel(spec);
+ let hit=null;
+ if(settings.snap&&settings.editor.roadConnectSnap!==false&&connect&&!event.shiftKey){
+  if(chord){
+   const target=point;
+   let best=radius;
+   for(const segment of index.nearby(target,best)){
+    if(!match(segment.feature))continue;
+    for(const intersection of circleSegmentHits(draft[0],chord,segment.a,segment.b)){
+     const error=distance(target,intersection.point);
+     if(error<best){best=error;hit={...segment,...intersection,distance:error};}
+    }
+   }
+  }else hit=index.nearest(point,radius,match);
+  if(hit&&!chord){
+   const part=geometryParts(hit.feature)[hit.partIndex];
+   const endpoints=[{point:part[0],index:0,t:0},{point:part.at(-1),index:part.length-2,t:1}];
+   const end=endpoints.map(p=>({...p,distance:distance(point,p.point)})).sort((a,b)=>a.distance-b.distance)[0];
+   if(end.distance<Math.min(radius,7/view.scale))hit={...hit,...end};
+  }
+ }
+ const reference=placeAgainstReference(point,event);
+ if(reference&&!referenceFeedback.guides.length&&(!hit||distance(reference,point)<hit.distance)){
+  return chord?roadDirection(draft[0],reference,null,chord):reference;
+ }
+ if(hit){
+  referenceFeedback=null;
+  roadSnap=hit;snapPoint=hit.point;roadFeedback={label:hit.t===0||hit.t===1?'节点吸附':'接入道路',at:hit.point};
+  return hit.point;
+ }
+ if(reference)point=reference;
+ if(chord)return roadDirection(draft[0],point,null,chord);
+ if(reference||!stage&&roadDrawing.alignment!=='block')return point;
+ const alignment=settings.snap&&!event.shiftKey?roadDrawing.alignment:'off';
+ const start=draft.at(-1)??point;
+ if(alignment==='block'&&!stage&&['line','free'].includes(mode)){
+  const offsetFrom=index.nearest(start,320,match),direction=roadTangent(offsetFrom);
+  if(direction&&Math.hypot(...direction)>0){
+   const target=(spec.width+offsetFrom.feature.width)/2+ROAD_CELL*ROAD_GRID_DEPTH*2;
+   const n=[direction[1],-direction[0]],size=Math.hypot(...n);
+   const sign=(start[0]-offsetFrom.point[0])*n[0]+(start[1]-offsetFrom.point[1])*n[1]<0?-1:1;
+   const aligned=offsetFrom.point.map((v,i)=>v+sign*n[i]*target/size);
+   if(distance(point,aligned)<=radius){
+    roadFeedback={label:'中心距 '+target+' m · 两侧各 6 格',at:aligned,line:[offsetFrom.point,aligned],blockDirection:direction};
+    return aligned;
+   }
+  }
+ }
+ if(!stage)return point;
+ const straight=mode==='line'||mode==='free';
+ const initialGuide=stage===1&&['circle','semicircle','ellipse','triangle','hexagon','road-arc','road-curve','road-spline'].includes(mode);
+ const alignVector=straight||initialGuide;
+ let direction=alignment==='block'?draftBlockDirections.get(start):null,labelText=direction?'平行街坊':'';
+ if(alignVector&&alignment==='angle'){
+  const angle=Math.atan2(point[1]-start[1],point[0]-start[0]),step=Math.PI/4,nearest=Math.round(angle/step)*step;
+  if(Math.abs(angle-nearest)<Math.PI/36){
+   direction=[Math.cos(nearest),Math.sin(nearest)];labelText='角度对齐';
+  }
+ }
+ if(alignVector&&['parallel','perpendicular','tangent'].includes(alignment)){
+  const target=draftRoadConnections.get(start)||index.nearest(start,Math.max(radius,25),match);
+  direction=roadTangent(target);
+  if(direction&&alignment==='perpendicular')direction=[-direction[1],direction[0]];
+  if(direction)labelText={parallel:'平行',perpendicular:'垂直',tangent:'相切'}[alignment];
+ }
+ if(direction)point=roadDirection(start,point,direction);
+ if(mode==='line'&&roadDrawing.length!==null){
+  point=roadDirection(start,point,direction,roadDrawing.length);
+  labelText+=(labelText?' · ':'')+'锁定长度';
+ }else if(straight&&roadDrawing.cellSnap&&(settings.snap||event.shiftKey)){
+  const meters=distance(start,point),snapped=Math.round(meters/ROAD_CELL)*ROAD_CELL;
+  if(snapped>=ROAD_CELL&&Math.abs(snapped-meters)<=Math.min(radius,ROAD_CELL/2)){
+   point=roadDirection(start,point,direction,snapped);labelText+=(labelText?' · ':'')+'8 米步长';
+  }
+ }
+ if(labelText)roadFeedback={label:labelText,at:point,line:[start,point],...(alignment==='block'?{blockDirection:direction}:{})};
+ return point;
+}
+function curveEndpointTangent(points,index){
+ const endpoint=points[index],previous=points[index-1];
+ if(!previous||!roadDrawing.endTangent||!project.settings.snap)return null;
+ const spec=roadDraftSpec();
+ const hit=draftRoadConnections.get(endpoint)||(endpoint===hover?roadSnap:null)||
+  getRoadSegmentIndex().nearest(endpoint,Math.min(18/view.scale,48),f=>
+   roadStackLevel(f)===roadStackLevel(spec)&&(isStreetRoad(spec)?isStreetRoad(f):f.type===spec.type));
+ const tangent=roadTangent(hit);
+ if(!tangent)return null;
+ const length=Math.hypot(...tangent),vector=[endpoint[0]-previous[0],endpoint[1]-previous[1]],span=Math.hypot(...vector);
+ if(length<1e-6||span<1e-6)return null;
+ const alignment=(tangent[0]*vector[0]+tangent[1]*vector[1])/length/span;
+ if(Math.abs(alignment)<.5)return null;
+ return tangent.map(value=>value*span*Math.sign(alignment)/length);
+}
 function constrained(e){
  let point=screenPoint(e);
- snapPoint=null;roadSnap=null;
+ snapPoint=null;roadSnap=null;roadFeedback=null;referenceFeedback=null;
+ if(tool==='road'){
+  point=constrainRoadDraft(point,e);
+  return point;
+ }
  if(e.shiftKey&&draft.length){
   const a=draft.at(-1),len=distance(a,point);
   const angle=Math.round(Math.atan2(point[1]-a[1],point[0]-a[0])/(Math.PI/4))*Math.PI/4;
@@ -343,19 +507,7 @@ function constrained(e){
    snapIndex={excluded,index:createSnapIndex(project.features,{visible:f=>f.kind!=='reference'&&featureVisible(f),exclude:excluded})};
   }
   const near=snapIndex.index.nearest(point,radius);
-  if(tool==='road'&&isStreetRoad({kind:'road',type:roadType})){
-   if(!roadSegmentIndex){
-    const roads=project.features.filter(f=>isStreetRoad(f)&&roadStackLevel(f)===0&&featureVisible(f));
-    roadSegmentIndex=createRoadSegmentIndex(roads);
-   }
-   roadSnap=roadSegmentIndex.nearest(point,radius);
-  }
-  if(roadSnap&&(!near||roadSnap.distance<=distance(point,near))){
-   point=roadSnap.point;snapPoint=point;
-  }else{
-   roadSnap=null;
-   if(near){point=near;snapPoint=point;}
-  }
+  if(near){point=near;snapPoint=point;}
   if(draft.length>=3&&['zone','district','building','interchange'].includes(tool)&&distance(point,draft[0])<radius){
    point=[...draft[0]];snapPoint=point;
   }
@@ -426,7 +578,7 @@ function refreshNavigationDetails(){
   updateView();
   if(needsRender)renderMap({terrain:false});
   else if(scaleChanged)for(const n of svg.querySelectorAll('[data-hit-width]'))n.setAttribute('stroke-width',Math.max(Number(n.getAttribute('data-hit-width')),13/view.scale));
-  renderDraft();renderSelection();renderMasterPlan();renderedScale=view.scale;
+  renderRoadGridOverlay();renderDraft();renderSelection();renderMasterPlan();renderedScale=view.scale;
  }finally{setMapLoading(false);}
 }
 const viewportScheduler=createViewportScheduler(previewNavigation,refreshNavigationDetails,{delay:150});
@@ -444,6 +596,15 @@ function renderBaseLayers(visible){
    const host=mapElement('referenceShapes'),color=featureDisplayColor(project,f);
    drawReferenceMarker(host,f.points[0],color,f.id);
    if(labelsVisibleInEditor(project,f))label(f.name,f.points[0],color,host,11,-12);
+  }
+  if(mapRoot===svg&&settings.editor.showShapeCenters!==false){
+   for(const {point,label:title} of shapeCenters(f)){
+    if(!inMap(point))continue;
+    const marker=node('circle',{cx:point[0],cy:point[1],screen:{r:4.5},fill:'#fff',
+     stroke:'#694a99','stroke-width':1.6,'vector-effect':'non-scaling-stroke','data-shape-center':title,
+     'data-id':f.id},mapElement('referenceShapes'));
+    node('title',{},marker).textContent=f.name+' · '+title;
+   }
   }
   if(f.kind==='zone'){const z=[f.type,zoneInfo(f.type)[1],featureDisplayColor(project,f)];const shape=node('path',{d:featurePath(f,true),fill:polygonFill(f,z[2]),'fill-rule':'evenodd','fill-opacity':settings.zoneOpacity/100,stroke:z[2],'stroke-width':1.3,'vector-effect':'non-scaling-stroke','stroke-dasharray':'none','data-id':f.id},mapElement('zoneShapes'));const hint=node('title',{},shape);hint.textContent=`${f.name} · ${z[1]} · ${fmtArea(area(f.points))}`;if(labelsVisibleInEditor(project,f)){const c=interiorPoint(f.points);if(project.proposal)zoneLabelCandidates.push({f,p:c});else label(f.tags?f.name+' · '+f.tags:f.name,c,'#3e6252',mapElement('noteShapes'),11)}}
   if(f.kind==='route'||f.kind==='road'&&f.type==='bus')renderNetworkFeature(f,!!project.proposal&&isSelected);
@@ -489,6 +650,7 @@ function drawGeometryGuides(geometry,host){
  }
  for(const {points:[a,b],label:title,secondary} of geometry.lines){
   const meters=distance(a,b),mid=[(a[0]+b[0])/2,(a[1]+b[1])/2];
+  if(!title||!meters)continue;
   const nx=(a[1]-b[1])/meters,ny=(b[0]-a[0])/meters;
   const direction=secondary?1:-1;
   const text=`${title} ${meters.toLocaleString('zh-CN',{maximumFractionDigits:2})} m`;
@@ -496,6 +658,10 @@ function drawGeometryGuides(geometry,host){
   const offsets=[gap,-gap,gap+16,-gap-16,gap+32,-gap-32].map(offset=>[nx*offset*direction,4+ny*offset*direction]);
   const tag=guideLabel(text,mid,offsets);
   tag.setAttribute('data-guide-dimension',title);tag.setAttribute('data-guide-length',meters);
+ }
+ for(const {point,label:title,meters,degrees} of geometry.dimensions||[]){
+  const text=title+' '+(meters!==undefined?fmt(meters):degrees.toFixed(1)+'°');
+  guideLabel(text,point,[[0,23],[0,-21],[0,39],[0,-37]]).setAttribute('data-guide-dimension',title);
  }
 }
 function drawReferenceMarker(host,[x,y],color,id){
@@ -514,15 +680,140 @@ function renderReferenceFeedback(host){
  node('circle',{cx:x,cy:y,screen:{r:8},fill:'none',stroke:color,'stroke-width':1.6,'vector-effect':'non-scaling-stroke'},group);
 }
 function shapeDrawing(){return drawingShape!=='free'&&['road','zone','district','building','interchange'].includes(tool);}
+function roadDraftReady(){
+ return draft.length>=(EDITOR_SHAPES[drawingShape]?.steps.length??2);
+}
+function draftGeometry(points){
+ const shape=EDITOR_SHAPES[drawingShape];
+ const continuous=shape?.continuous;
+ const options={};
+ if(tool==='road'&&['road-curve','road-spline','road-arc'].includes(drawingShape)&&points.length>=2){
+  const index=drawingShape==='road-arc'?1:points.length-1;
+  if(drawingShape!=='road-curve'||points.length===3)options.endTangent=curveEndpointTangent(points,index);
+ }
+ if(tool==='road'&&drawingShape==='road-arc'&&roadDrawing.sweep!==null)options.sweep=roadDrawing.sweep;
+ if(tool==='road'&&continuous&&points.length>=2&&(roadDrawing.alignment==='tangent'||options.endTangent)){
+  const tangents=points.map((point,i)=>{
+   if(i===points.length-1&&options.endTangent)return options.endTangent;
+   if(roadDrawing.alignment!=='tangent'||i!==0)return null;
+   const hit=draftRoadConnections.get(point)|| (point===hover?roadSnap:null);
+   const tangent=roadTangent(hit);
+   if(!tangent)return null;
+   const a=points[i===0?0:i-1],b=points[i===0?1:i],v=[b[0]-a[0],b[1]-a[1]];
+   const size=Math.hypot(...tangent),sign=Math.sign(tangent[0]*v[0]+tangent[1]*v[1])||1;
+   return size?tangent.map(n=>n*Math.hypot(...v)*sign/size):null;
+  });
+  if(tangents.some(Boolean))options.tangents=tangents;
+ }
+ if(drawingShape==='road-arc'&&roadDrawing.radius!==null)options.radius=roadDrawing.radius;
+ const geometry=editorShapeFromEdge(drawingShape,points,tool!=='road',options);
+ if(geometry&&options.endTangent&&!continuous&&options.radius==null&&options.sweep==null){
+  const endpoint=geometry.points.at(-1),[tx,ty]=options.endTangent,s=Math.hypot(tx,ty),length=Math.min(80,s);
+  geometry.lines.push({points:[[endpoint[0]-tx*length/s,endpoint[1]-ty*length/s],endpoint],secondary:true});
+ }
+ return geometry&&{...geometry,...(options.tangents?{tangents:options.tangents}:{})};
+}
+function gridEnabled(){
+ if(!project.settings.editor.roadGrid||view.scale*ROAD_CELL<3.5)return false;
+ return tool==='road'||tool==='select'&&getSelectedFeatures().some(f=>f.kind==='road'&&canEditFeature(f));
+}
+let gridRaster=null,gridDepth=null;
+function roadGridWater(){
+ const raster=project.rasters.find(r=>r.id==='depth');
+ if(gridRaster===raster)return gridDepth;
+ gridRaster=raster;gridDepth=null;
+ if(!raster)return null;
+ const bytes=terrainFiles.get(raster.id+':'+terrainFingerprint(raster.data));
+ if(bytes)try{gridDepth=readTerrainTiff(bytes.slice().buffer);}catch{}
+ return gridDepth;
+}
+function paintRoadGrid(road,host,scene,preview=false){
+ const cells=roadGridCells(road,scene.bounds,cell=>{
+  if(cell.corners.some(p=>!inMap(p)))return false;
+  const depth=scene.depth;
+  if(depth&&[cell.center,...cell.corners].some(([x,y])=>{
+   const col=Math.min(depth.width-1,Math.floor(x*depth.width/SIZE));
+   const row=Math.min(depth.height-1,Math.floor(y*depth.height/SIZE));
+   return depth.values[row*depth.width+col]>0;
+  }))return false;
+  if(scene.occupancy.overlaps(cell,preview?road.id:null))return false;
+  for(const segment of scene.index.nearby(cell.center,scene.margin)){
+   if(segment.feature.id!==road.id&&roadCoversCell(cell,segment))return false;
+  }
+  scene.occupancy.add(cell);
+  return true;
+ });
+ for(const side of ['left','right']){
+  const part=cells.filter(cell=>cell.side===side);
+  if(part.length)node('path',{d:part.map(cell=>pathData(cell.corners,true)).join(' '),
+   fill:'#9bcd91','fill-opacity':preview?.23:.13,stroke:preview?'#477d4d':'#618361',
+   'stroke-opacity':preview?.8:.55,'stroke-width':.65,'vector-effect':'non-scaling-stroke',
+   'pointer-events':'none','data-road-grid':side,'data-road-grid-cell-count':part.length,
+   ...(road.id?{'data-render-id':road.id}:{})},host);
+ }
+}
+function renderRoadGridOverlay(){
+ const host=$('roadGridShapes');host.replaceChildren();
+ if(!gridEnabled()){roadGridScene=null;return;}
+ const bounds=viewportBounds(.1),center=[(bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2];
+ const nearby=getRoadSegmentIndex().nearby(center,Math.max(bounds[2]-bounds[0],bounds[3]-bounds[1])/2+150);
+ const roads=[...new Set([...nearby].map(s=>s.feature).filter(f=>roadStackLevel(f)===0&&(isStreetRoad(f)||f.type==='rail')))];
+ const index=createRoadSegmentIndex(roads,64),margin=Math.max(0,...roads.map(f=>f.width/2))+ROAD_CELL;
+ roadGridScene={bounds,index,margin,depth:roadGridWater(),occupancy:createRoadGridOccupancy()};
+ for(const road of roads.sort((a,b)=>Number(!!b.carto)-Number(!!a.carto))){
+  if(roadGridSides(road)!=='none')paintRoadGrid(road,host,roadGridScene);
+ }
+}
+function previewRoadGrid(road,group){
+ if(roadGridScene&&gridEnabled()){
+  const occupancy=createRoadGridOccupancy(),settled=roadGridScene.occupancy;
+  paintRoadGrid(road,group,{...roadGridScene,occupancy:{
+   overlaps:cell=>occupancy.overlaps(cell)||settled.overlaps(cell,road.id),
+   add:occupancy.add,
+  }},true);
+ }
+}
+function paintRoadPreview(points,group){
+ const road={...roadDraftSpec(),id:'',points};
+ previewRoadGrid(road,group);
+ const color=project.settings.editor.roadStyles[roadType].color;
+ node('path',{d:pathData(points),fill:'none',stroke:color,'stroke-width':road.width,
+  'stroke-opacity':.61,'stroke-linecap':'butt','stroke-linejoin':'round','pointer-events':'none','data-road-draft':''},group);
+ node('path',{d:pathData(points),fill:'none',stroke:'#226552','stroke-width':1.2,
+  'stroke-dasharray':'5 4','vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
+}
+function drawRoadFeedback(group){
+ if(snapPoint)node('circle',{cx:snapPoint[0],cy:snapPoint[1],screen:{r:7},fill:'none',stroke:'#258568',
+  'stroke-width':1.5,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
+ if(!roadFeedback||!project.settings.editor.geometryGuides)return;
+ if(roadFeedback.line)node('path',{d:pathData(roadFeedback.line),fill:'none',stroke:'#495d8b','stroke-width':1,
+  'stroke-dasharray':'4 4','vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
+ label(roadFeedback.label,roadFeedback.at,'#295c55',group,11,-15);
+}
+function drawRoadAngle(group,points){
+ if(points.length<2)return;
+ const end=points.at(-1),start=points.at(-2);
+ if(distance(start,end)<.001)return;
+ const degrees=(Math.atan2(end[0]-start[0],start[1]-end[1])*180/Math.PI+360)%360;
+ const text='方向 '+(Math.round(degrees*10)%3600/10).toFixed(1)+'°';
+ label(text,end,'#294f65',group,11,20).setAttribute('data-road-angle','');
+}
 function renderShapeDraft(group){
- const definition=EDITOR_SHAPES[drawingShape],controls=draft.length<definition.steps.length&&hover?[...draft,hover]:draft;
- const geometry=editorShape(drawingShape,controls,tool!=='road');
+ const definition=EDITOR_SHAPES[drawingShape];
+ const more=definition.continuous?draft.length<120:draft.length<definition.steps.length;
+ const controls=more&&hover?[...draft,hover]:draft;
+ const geometry=draftGeometry(controls);
  const color=geometry&&geometry.points.every(inMap)?'#276c5d':'#a96646';
  if(geometry){
-  node('path',{d:pathData(geometry.points,tool!=='road'),fill:tool==='road'?'none':color,'fill-opacity':.18,stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
+  if(tool==='road'&&geometry.points.every(inMap))paintRoadPreview(geometry.points,group);
+  else node('path',{d:pathData(geometry.points,tool!=='road'),fill:tool==='road'?'none':color,'fill-opacity':.18,stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
   drawGeometryGuides(geometry,group);
  }else if(controls.length>1)node('path',{d:pathData(controls),fill:'none',stroke:color,'stroke-dasharray':'5 4','vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
  for(const p of draft)node('circle',{cx:p[0],cy:p[1],screen:{r:4},fill:'#fff',stroke:color,'stroke-width':1.5,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
+ if(tool==='road'){
+  drawRoadAngle(group,roadShape(drawingShape)&&geometry?geometry.points:controls);
+  drawRoadFeedback(group);
+ }
  $('drawingActions').hidden=false;$('cancelBtn').hidden=false;
  $('finishBtn').disabled=draft.length<definition.steps.length;
 }
@@ -536,25 +827,30 @@ function renderDraft(){if(tool==='asset-place'){renderAssetPreview();return;}
   return;
  }
  if(shapeDrawing()){renderShapeDraft(group);return;}
- $('drawingActions').hidden=draft.length===0;$('finishBtn').disabled=draft.length<(tool==='building'&&buildingGeometry==='point'?1:['zone','district','building','interchange'].includes(tool)?3:2);const points=[...draft];if(hover&&draft.length)points.push(hover);if(!points.length)return;const color=tool==='road'?roadInfo(roadType).color:tool==='zone'?zoneInfo(zoneType)[2]:tool==='district'?'#598c8c':'#315e50';
- if(points.length>1)node('path',{d:pathData(points,['zone','district','building','interchange'].includes(tool)&&points.length>2),fill:['zone','district','building','interchange'].includes(tool)?color:'none','fill-opacity':.18,stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke','stroke-dasharray':'6 5','pointer-events':'none'},group);
+ $('drawingActions').hidden=draft.length===0;$('finishBtn').disabled=draft.length<(tool==='building'&&buildingGeometry==='point'?1:['zone','district','building','interchange'].includes(tool)?3:2);const points=[...draft];if(hover&&draft.length)points.push(hover);if(!points.length){if(tool==='road')drawRoadFeedback(group);return;}const color=tool==='road'?roadInfo(roadType).color:tool==='zone'?zoneInfo(zoneType)[2]:tool==='district'?'#598c8c':'#315e50';
+ if(points.length>1){
+  if(tool==='road')paintRoadPreview(points,group);
+  else node('path',{d:pathData(points,['zone','district','building','interchange'].includes(tool)&&points.length>2),fill:['zone','district','building','interchange'].includes(tool)?color:'none','fill-opacity':.18,stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke','stroke-dasharray':'6 5','pointer-events':'none'},group);
+ }
  for(const p of draft)node('circle',{cx:p[0],cy:p[1],screen:{r:4},fill:'#fff',stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
- if(snapPoint)node('circle',{cx:snapPoint[0],cy:snapPoint[1],screen:{r:8},fill:'none',stroke:'#258568','stroke-width':1.5,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
+ if(tool==='road'){drawRoadAngle(group,points);drawRoadFeedback(group);}
+ else if(snapPoint)node('circle',{cx:snapPoint[0],cy:snapPoint[1],screen:{r:8},fill:'none',stroke:'#258568','stroke-width':1.5,'vector-effect':'non-scaling-stroke','pointer-events':'none'},group);
  if(points.length>1){const p=points.at(-1),value=['zone','district','building','interchange'].includes(tool)&&points.length>2?fmtArea(area(points)):fmt(length(points));label(value,p,color,group,12,-15)}
  $('finishBtn').disabled=draft.length<(tool==='building'&&buildingGeometry==='point'?1:['zone','district','building','interchange'].includes(tool)?3:2);
 }
 function updateStatus(){
  if(tool==='asset-place'){updateAssetStatus();return;}
  const current=getSelected();
- const names={select:'单击查看对象，Shift＋单击多选，B 框选',box:'完整框住当前图层的对象，按住 Shift 追加',pan:'拖动画布平移，滚轮缩放',measure:'逐点测量 · Enter 完成 · Esc 清除',road:`绘制${roadInfo(roadType).name} · 单击加点 · Enter 完成`,zone:`绘制${zoneInfo(zoneType)[1]} · 至少 3 点 · Enter 闭合`,district:'绘制片区边界 · 至少 3 点 · Enter 闭合',building:'绘制建筑 · 单击加点 · Enter 完成',interchange:'绘制立交预留范围 · Enter 完成',reference:'单击放置参考点，选中后可输入精确坐标',note:'在地图上单击添加标注'};
+ const names={select:'单击查看对象，Shift＋单击多选，B 框选',box:'完整框住当前大类的对象，按住 Shift 追加',pan:'拖动画布平移，滚轮缩放',measure:'逐点测量 · Enter 完成 · Esc 清除',road:`绘制${roadInfo(roadType).name} · 单击加点 · Enter 完成`,zone:`绘制${zoneInfo(zoneType)[1]} · 至少 3 点 · Enter 闭合`,district:'绘制片区边界 · 至少 3 点 · Enter 闭合',building:'绘制建筑 · 单击加点 · Enter 完成',interchange:'绘制立交预留范围 · Enter 完成',reference:'单击放置参考点，选中后可输入精确坐标',note:'在地图上单击添加标注'};
  let status=names[tool]||'';
  if(tool==='select'&&current){
   if(selectedGroup?.has(selected))status=`已选 ${getSelectedFeatures().length} 个对象 · 拖动移动 · Delete 删除`;
   else status=editBlockReason(current)||(current.shape?'拖动控制点调整图形；拖动边缘移动':current.assetPlacement?'拖动建筑整体移动；右栏可调整位置和角度':'双击边线加节点；Alt＋单击选择被覆盖的片区');
  }
  if(shapeDrawing()){
-  const {name,steps}=EDITOR_SHAPES[drawingShape];
-  status=steps[draft.length]?`${name} · 单击设置${steps[draft.length]} · Esc 取消`:`${name} · Enter 完成 · Backspace 返回上一步`;
+  const {name,continuous}=EDITOR_SHAPES[drawingShape],steps=editorDrawingSteps(drawingShape);
+  status=continuous&&draft.length>=2?name+' · 单击加经过点 · Enter 完成'
+   :steps[draft.length]?`${name} · 单击设置${steps[draft.length]} · Esc 取消`:`${name} · Enter 完成 · Backspace 返回上一步`;
  }
  $('toolStatus').textContent=status;$('toolStatus').title=status;
 }
@@ -572,7 +868,7 @@ function draftRoadFeatures(road){
   const hit=draftRoadConnections.get(point);
   if(!hit)continue;
   const target=project.features.find(f=>f.id===hit.feature.id);
-  if(target!==hit.feature||!canEditFeature(target))continue;
+  if(target!==hit.feature||!canEditFeature(target)||target.shape||roadStackLevel(target)!==roadStackLevel(road))continue;
   if(!byRoad.has(target.id))byRoad.set(target.id,[]);
   byRoad.get(target.id).push(hit);
  }
@@ -584,12 +880,13 @@ function selectFeature(feature,nodeIndex=null){
 function selectFeatures(features,nodeIndex=null){
  assetPanelMode='properties';
  const feature=features.at(-1);
+ if(shapePin?.id!==feature?.id||features.length!==1)shapePin=null;
  selectedGroup=features.length>1?new Set(features.map(f=>f.id)):null;
  selected=feature?.id??null;
  selectedNode=selectedGroup?null:nodeIndex;
  updateStatus();
  if(project.proposal&&project.settings.notesVisible)render();
- else renderSelection();
+ else{renderRoadGridOverlay();renderSelection();}
  syncUI();
  renderProperties();
  if(inspectorMode==='local'&&feature?.kind==='district'&&feature.level!=='tile'&&$('localPlanDistrict').value!==feature.id){
@@ -694,15 +991,16 @@ function toggleSelectedObject(feature){
  const group=getSelectedFeatures().filter(inEditLayer);
  selectFeatures(group.some(f=>f.id===feature.id)?group.filter(f=>f.id!==feature.id):[...group,feature]);
 }
-function startFeatureDrag(feature,handle,control,point){
+function startFeatureDrag(feature,handle,control,point,tangent=null){
  const group=getSelectedFeatures().filter(canEditFeature);
  const entries=[];
  if(group.length>1){
   const ids=new Set(group.map(f=>f.id));
   for(const [index,f] of project.features.entries())if(ids.has(f.id))entries.push({index,original:structuredClone(f)});
  }else entries.push({index:project.features.indexOf(feature),original:structuredClone(feature)});
- const radial=feature.shape&&!['line','rectangle','square'].includes(feature.shape.type);
- const kind=entries.length>1?'group':handle?'node':control!==null&&!(control===0&&radial)?'shape':'feature';
+ const radial=feature.shape&&(feature.shape.type==='road-arc'||!roadShape(feature.shape.type)&&!['line','rectangle','square'].includes(feature.shape.type));
+ const kind=entries.length>1?'group':handle?'node':tangent!==null?'tangent':control!==null&&!(control===0&&radial)?'shape':'feature';
+ if(tangent!==null)control=tangent;
  drag={kind,id:feature.id,node:handle,control,start:point,entries,moved:false};
 }
 function dragBounds(entries){
@@ -720,18 +1018,42 @@ function moveDraggedGeometry(f,original,dx,dy){
  if(original.poi)f.poi=translate(original.poi);
  if(original.shape)f.shape={...original.shape,controls:original.shape.controls.map(translate)};
 }
-function resizeDraggedShape(f,original,index,point){
+function resizeDraggedShape(f,original,index,point,tangent=false){
  const controls=original.shape.controls.slice(),[origin,end,side]=controls;
- controls[index]=point;
- if(index===1&&side){
+ const shape={...original.shape,controls};
+ if(tangent){
+  const sign=index===controls.length-1?-3:3,anchor=controls[index];
+  shape.tangents=controls.map((p,i)=>i===index?[(point[0]-anchor[0])*sign,(point[1]-anchor[1])*sign]:shape.tangents?.[i]??null);
+ }else controls[index]=point;
+ if(shape.type==='road-arc'&&index===2){
+  const sweep=signedRoadSweep(origin,end,point),previous=shape.sweep??signedRoadSweep(origin,end,side);
+  const candidates=[sweep,sweep+Math.PI*2,sweep-Math.PI*2].filter(v=>Math.abs(v)<Math.PI*2);
+  shape.sweep=candidates.reduce((a,b)=>Math.abs(b-previous)<Math.abs(a-previous)?b:a);
+ }else if(index===1&&side&&!roadShape(shape.type)){
   const ax=end[0]-origin[0],ay=end[1]-origin[1],bx=point[0]-origin[0],by=point[1]-origin[1];
   const offset=(ax*(side[1]-origin[1])-ay*(side[0]-origin[0]))/Math.hypot(ax,ay),radius=Math.hypot(bx,by);
   if(radius<1)return;
   controls[2]=[origin[0]-by*offset/radius,origin[1]+bx*offset/radius];
  }
- const geometry=editorShape(original.shape.type,controls,isPolygonFeature(f));
+ const geometry=editorShape(shape.type,controls,isPolygonFeature(f),shape);
  if(!geometry||!geometry.points.every(inMap)||!geometry.controls.every(inMap))return;
- f.points=geometry.points;f.shape={type:original.shape.type,controls:geometry.controls};
+ f.points=geometry.points;f.shape={...shape,controls:geometry.controls};
+}
+const roadDraftScheduler=createEditScheduler(renderDraft);
+function addShapeDraftPoint(point){
+ roadDraftScheduler.cancel();
+ const {steps,continuous}=EDITOR_SHAPES[drawingShape],count=steps.length;
+ if(continuous){
+  if(draft.length>=120){toast('已到 120 个经过点，请完成后再接下一段');return;}
+  if(draft.length&&distance(point,draft.at(-1))<1)return;
+ }else if(draft.length===count)draft.pop();
+ if(roadSnap)draftRoadConnections.set(point,roadSnap);
+ draft.push(point);hover=null;updateStatus();renderDraft();
+ if(!continuous&&draft.length===count)finish();
+}
+function markShapePin(feature,point,labelText){
+ shapePin={id:feature.id,point:[...point],label:labelText};
+ renderSelection();renderProperties();
 }
 svg.addEventListener('pointerdown',e=>{
  if(e.button!==0&&e.button!==1)return;
@@ -746,13 +1068,20 @@ svg.addEventListener('pointerdown',e=>{
   e.preventDefault();drag={kind:'box',start:point,end:point,additive:e.shiftKey,pointerId:e.pointerId};
   svg.setPointerCapture(e.pointerId);renderDraft();return;
  }
+ if(shapeDrawing()&&!draft.length&&!EDITOR_SHAPES[drawingShape].continuous&&inMap(point)){
+  const start=constrained(e);
+  if(inMap(start)){
+   drawingPress={point:start,raw:point,hit:roadSnap,direction:roadFeedback?.blockDirection,pointerId:e.pointerId,moved:false};
+   svg.setPointerCapture(e.pointerId);
+  }
+ }
  if(tool!=='select')return;
  const target=e.target.closest('[data-id]');
  const picked=target?project.features.find(f=>f.id===target.dataset.id):null;
  const current=getSelected();
- const handle=target?.dataset.node,control=target?.dataset.shapeControl;
+ const handle=target?.dataset.node,control=target?.dataset.shapeControl,tangent=target?.dataset.shapeTangent,anchor=target?.dataset.shapeAnchor;
  let feature=picked;
- if(handle===undefined&&control===undefined){
+ if(handle===undefined&&control===undefined&&tangent===undefined&&anchor===undefined){
   if(!e.altKey&&!picked&&nearSelectedEdge(current,point))feature=current;
   else if(e.altKey||!picked){
    const districts=project.features.filter(f=>f.kind==='district'&&featureVisible(f));
@@ -769,13 +1098,37 @@ svg.addEventListener('pointerdown',e=>{
  }
  if(feature!==current||selectedHandle?.partIndex!==selectedNode?.partIndex||selectedHandle?.index!==selectedNode?.index)
   selectFeature(feature,selectedHandle);
- if(canEditFeature(feature)&&e.detail<=1)startFeatureDrag(feature,selectedHandle,selectedControl,point);
+ if(canEditFeature(feature)&&feature.shape&&editorShapeDimensions(feature.shape.type,feature.shape.controls).length){
+  if(anchor!==undefined){markShapePin(feature,feature.points[Number(anchor)],'顶点 '+(Number(anchor)+1));return;}
+  if(selectedControl!==null){
+   markShapePin(feature,feature.shape.controls[selectedControl],EDITOR_SHAPES[feature.shape.type].steps[selectedControl]||'控制点');
+  }else if(tangent===undefined&&nearSelectedEdge(feature,point)){
+   const edge=nearestGeometryEdge(feature,point);
+   let pin=edge.point;
+   if(feature.shape.type==='circle'||feature.shape.type==='semicircle'&&edge.index<feature.points.length-1){
+    const [center,rim]=feature.shape.controls;
+    pin=roadDirection(center,pin,null,distance(center,rim));
+   }
+   markShapePin(feature,pin,'边上点');
+  }
+ }
+ if(canEditFeature(feature)&&e.detail<=1)startFeatureDrag(feature,selectedHandle,selectedControl,point,tangent===undefined?null:Number(tangent));
 });
 svg.addEventListener('pointermove',e=>{
  const point=screenPoint(e);
  $('coordinates').textContent=inMap(point)?`X ${Math.round(point[0])} m · Y ${Math.round(point[1])} m`:'地图范围外';
  if(!drag){
-  if(['road','zone','district','building','interchange','measure','reference'].includes(tool)){hover=constrained(e);renderDraft();}
+  if(drawingPress&&!drawingPress.moved&&distance(point,drawingPress.raw)*view.scale>=5){
+   const {point:anchor,hit,direction}=drawingPress;
+   drawingPress.moved=true;
+   if(hit)draftRoadConnections.set(anchor,hit);
+   if(direction)draftBlockDirections.set(anchor,direction);
+   draft=[anchor];updateStatus();
+  }
+  if(['road','zone','district','building','interchange','measure','reference'].includes(tool)){
+   hover=constrained(e);
+   if(tool==='road')roadDraftScheduler.schedule();else renderDraft();
+  }
   return;
  }
  if(drag.kind==='box'){drag.end=point;renderDraft();return;}
@@ -801,12 +1154,25 @@ svg.addEventListener('pointermove',e=>{
   if(drag.kind==='node'){
    geometryParts(f)[drag.node.partIndex][drag.node.index]=constrained(e);
    if(f.outlineParts)f.outlineDetached=true;
-  }else if(drag.kind==='shape')resizeDraggedShape(f,original,drag.control,constrained(e));
+  }else if(drag.kind==='shape'||drag.kind==='tangent')resizeDraggedShape(f,original,drag.control,
+   drag.kind==='tangent'?point:constrained(e),drag.kind==='tangent');
   else moveDraggedGeometry(f,original,dx,dy);
  }
  editPreviewScheduler.schedule();
 });
 function endDrag(e){
+ if(drawingPress){
+  const press=drawingPress;drawingPress=null;
+  if(svg.hasPointerCapture(press.pointerId))svg.releasePointerCapture(press.pointerId);
+  if(press.moved){
+   if(e.type==='pointerup'){
+    const p=constrained(e);
+    if(inMap(p))addShapeDraftPoint(p);
+    suppressClick=true;setTimeout(()=>suppressClick=false,50);
+   }else{draft=[];hover=null;updateStatus();renderDraft();}
+   return;
+  }
+ }
  if(!drag)return;
  if(drag.kind==='box'){
   const box=drag;drag=null;
@@ -839,7 +1205,7 @@ function endDrag(e){
  clearDragPreview();drag=null;referenceFeedback=null;
  if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId);
  viewport.style.cursor=tool==='pan'?'grab':tool==='select'?'default':'crosshair';
- if(moved){render();renderProperties();}
+ if(moved){shapePin=null;render();renderProperties();}
  if(committed)persist();
  if(pan)suppressClick=true;
  setTimeout(()=>suppressClick=false,50);
@@ -854,12 +1220,10 @@ svg.addEventListener('click',e=>{
  if(tool==='reference'){draft=[constrained(e)];finish();return;}
  if(['road','zone','district','building','interchange','measure'].includes(tool)){
   const p=constrained(e);
+  if(tool==='road'&&!inMap(p)){toast('控制点超出地图范围');return;}
+  if(roadFeedback?.blockDirection)draftBlockDirections.set(p,roadFeedback.blockDirection);
   if(shapeDrawing()){
-   const count=EDITOR_SHAPES[drawingShape].steps.length;
-   if(draft.length===count)draft.pop();
-   if(roadSnap)draftRoadConnections.set(p,roadSnap);
-   draft.push(p);hover=null;updateStatus();renderDraft();
-   if(draft.length===count)finish();
+   addShapeDraftPoint(p);
    return;
   }
   if(['zone','district','building','interchange'].includes(tool)&&draft.length>=3&&distance(p,draft[0])<8/view.scale){finish();return;}
@@ -884,10 +1248,16 @@ svg.addEventListener('dblclick',e=>{
   render();renderProperties();persist();
  }catch(error){toast(error.message);}
 });
+svg.addEventListener('contextmenu',e=>{
+ if(tool!=='road')return;
+ e.preventDefault();
+ if(!draft.length){setTool('select');return;}
+ draft.pop();hover=null;roadFeedback=null;snapPoint=null;updateStatus();renderDraft();
+});
 viewport.addEventListener('wheel',e=>{e.preventDefault();if(!drag)zoom(wheelZoomFactor(e.deltaY,e.deltaMode,viewport.clientHeight),screenPoint(e));},{passive:false});
 function beginBoxSelection(){
  const key=activeLayer.key;
- if(!project.settings.editor.layers[key]||GROUPS.some(([group])=>group===key)||key.startsWith('terrain:')){toast('请选择要框选的具体图层');return;}
+ if((!project.settings.editor.layers[key]&&!roadCategory(key)&&!GROUPS.some(([group])=>group===key))||groupForLayer(key)==='terrain'){toast('请选择要框选的对象大类');return;}
  setTool('box');
 }
 window.addEventListener('keydown',e=>{
@@ -906,7 +1276,7 @@ window.addEventListener('keydown',e=>{
  if(key==='enter'){e.preventDefault();finish();}
  if(key==='delete'||key==='backspace'){
   e.preventDefault();
-  if(draft.length){draft.pop();updateStatus();renderDraft();}else deleteSelected();
+  if(draft.length){draft.pop();hover=null;roadFeedback=null;snapPoint=null;updateStatus();renderDraft();}else deleteSelected();
  }
  if(key==='v')setTool('select');
  if(key==='b')beginBoxSelection();
@@ -939,6 +1309,16 @@ for(const key of ['grid','snap','notesVisible']){
  };
 }
 $('snapTool').onclick=()=>$('snapToggle').click();
+$('shapeCentersToggle').onchange=e=>{
+ project.settings.editor.showShapeCenters=e.target.checked;referenceFeedback=null;render();persist();
+};
+$('roadGridToggle').onchange=e=>setRoadGrid(e.target.checked);
+function setRoadGrid(visible){
+ project.settings.editor.roadGrid=visible;
+ $('roadGridToggle').checked=visible;
+ if($('drawRoadGrid'))$('drawRoadGrid').checked=visible;
+ renderRoadGridOverlay();renderDraft();persist();
+}
 $('alignTool').onclick=()=>{
  project.settings.editor.referenceAlign=!project.settings.editor.referenceAlign;
  referenceFeedback=null;syncSnapTools();renderDraft();persist();
@@ -963,19 +1343,17 @@ function featureVisible(f){
 }
 function locked(f){return !!(basePlanningState&&planningWorkspace.referenceIds.has(f?.id))||lockedInEditor(project,f)}
 function inEditLayer(f){
- return !!f&&layerKey(f)===activeLayer.key&&(!activeMunicipalClass||municipalClass(f)===activeMunicipalClass);
+ return !!f&&groupForLayer(layerKey(f))===groupForLayer(activeLayer.key);
 }
 function editBlockReason(f){
- if(!inEditLayer(f))return '请先选定对象所在图层';
+ if(!inEditLayer(f))return '请先激活对象所在大类';
  if(locked(f))return '图层或对象来源已锁定';
  if(!featureVisible(f))return '请先显示此对象';
  return '';
 }
 function canEditFeature(f){return !editBlockReason(f);}
 function syncCurrentEditLayer(){
- const layer=project.settings.editor.layers[activeLayer.key];
- const name=activeMunicipalClass?MUNICIPAL_TYPES.find(([id])=>id===activeMunicipalClass)?.[1]:layerName(activeLayer.key);
- const text=layer&&!GROUPS.some(([id])=>id===activeLayer.key)?`当前图层 · ${name}${layer.locked?'（锁定）':''}`:'请选择要编辑的具体图层';
+ const text='当前编辑大类 · '+layerName(groupForLayer(activeLayer.key));
  $('currentEditLayer').textContent=text;$('currentEditLayer').title=text;
 }
 function syncSnapTools(){
@@ -987,9 +1365,14 @@ function syncSnapTools(){
 function polygonFill(f,color){if(!f.fillStyle||f.fillStyle==='solid')return color;const id='fill-'+f.id.replace(/[^a-z0-9-]/gi,'');let p=mapElement(id);if(!p){p=node('pattern',{id,width:60,height:60,patternUnits:'userSpaceOnUse'},mapRoot.querySelector('defs'));}p.replaceChildren();node('rect',{width:60,height:60,fill:color,'fill-opacity':.3},p);if(f.fillStyle==='hatch')node('path',{d:'M0 60L60 0',stroke:color,'stroke-width':12},p);else node('circle',{cx:30,cy:30,r:9,fill:color},p);return `url(#${id})`}
 function layerName(key){
  const groups=Object.fromEntries(GROUPS);if(groups[key])return groups[key];
+ const category=roadCategory(key);
+ if(category?.[0]===key)return category[1];
  if(key==='reference:point')return '参考点位';
  if(key.startsWith('building:'))return BUILDINGS.find(([id])=>id===key.split(':')[1])?.[1]||'其他建筑';
  return ({'district:large':'大片区','district:small':'小片区','district:tile':'游戏地块','zone':'功能区块','zoning:boundary':'游戏用地区划','road:interchange':'立交预留范围','terrain:landwater':'陆地／水体简图','terrain:elevation':'Elevation 地形','terrain:depth':'Depth 水体','terrain:topographic':'等高线地形图','route:bus':'公交','route:metro':'地铁线路','route:train':'客运铁路线路','route:water':'水上交通','route:air':'航空线路','route:other':'其他交通线路'})[key]||roadInfo(key.split(':')[1]).name;
+}
+function navigationLayers(group){
+ return group==='network'?[...ROAD_CATEGORIES.map(([key])=>key),'road:interchange']:layerKeysForGroup(group);
 }
 function expandLayerGroup(key,open=true){
  expandedGroups.clear();if(open)expandedGroups.add(key);
@@ -1017,11 +1400,11 @@ function buildLayers(){
   section.querySelector('.group-title').onclick=()=>{expandLayerGroup(g);activateLayer(g);};
   section.querySelector('.group-fold').onclick=()=>expandLayerGroup(g,!expandedGroups.has(g));
   if(g==='network'){section.querySelector('.group-heading').oncontextmenu=ev=>{ev.preventDefault();openNetworkSettings()};}
-  for(const key of layerKeysForGroup(g)){
+  for(const key of navigationLayers(g)){
    const row=document.createElement('div');row.className='editor-layer';row.dataset.layerKey=key;
-   const color=key.startsWith('road:')&&key!=='road:interchange'?project.settings.editor.roadStyles[key.split(':')[1]].color:project.settings.editor.layers[key].color||({'terrain:landwater':'#66b8e5','terrain:depth':'#3185b0','terrain:elevation':'#8fa475','terrain:topographic':'#9b916e'}[key]||defaultLayerColor(key));
+   const color=key.startsWith('road:')&&key!=='road:interchange'?project.settings.editor.roadStyles[key==='road:small'?'local':key.split(':')[1]].color:project.settings.editor.layers[key].color||({'terrain:landwater':'#66b8e5','terrain:depth':'#3185b0','terrain:elevation':'#8fa475','terrain:topographic':'#9b916e'}[key]||defaultLayerColor(key));
    row.innerHTML=`<input type="checkbox" data-layer-visible="${key}" aria-label="显示${layerName(key)}"><button class="category-button" data-category="${key}"><span class="layer-chip ${key.startsWith('road:')?'road-chip':''}" style="background:${key==='road:rail'?'repeating-linear-gradient(90deg,'+color+' 0 5px,#fff 5px 10px)':color}"></span>${layerName(key)}</button>`;
-   row.querySelector('input').onchange=ev=>{checkpoint();project.settings.editor.layers[key].visible=ev.target.checked;changed()};row.querySelector('button').onclick=()=>activateLayer(key);
+   row.querySelector('input').onchange=ev=>{checkpoint();for(const member of roadCategoryLayers(key))project.settings.editor.layers[member].visible=ev.target.checked;changed()};row.querySelector('button').onclick=()=>activateLayer(key);
    section.querySelector('.group-content').appendChild(row);
    if(key==='building:municipal')appendMunicipalTree(section.querySelector('.group-content'),row);
   }
@@ -1038,16 +1421,17 @@ function changed(){
  updateStatus();syncUI();render();renderProperties();persist();
 }
 function activateLayer(key,source='manual',municipal=null){activeMunicipalClass=municipal;assetPanelMode='properties';
- activeLayer={key,source};listQuery='';selected=null;selectedGroup=null;drawingShape='free';setTool('select',{redraw:false});project.settings.editor.groups[groupForLayer(key)]=true;
- const l=project.settings.editor.layers[key];if(l){l.visible=true;l[source]=true;}
+ key=roadCategoryKey(key);
+ activeLayer={key,source};listQuery='';selected=null;selectedGroup=null;drawingShape=/^road:(?!interchange$)/.test(key)?'line':'free';resetRoadSpec();setTool('select',{redraw:false});project.settings.editor.groups[groupForLayer(key)]=true;
+ for(const member of roadCategoryLayers(key)){const l=project.settings.editor.layers[member];if(l){l.visible=true;l[source]=true;}}
  if(key.startsWith('building:')){buildingType=key.split(':')[1];project.settings.editor.layers.building.visible=true;}
- if(key.startsWith('road:')&&key!=='road:interchange')roadType=key.split(':')[1];
+ if(roadCategory(key))selectRoadPreset(defaultRoadPreset(key,roadTemplates(key)));
  if(key.startsWith('district:'))districtLevel=key.split(':')[1];
  if(municipal)project.settings.editor.municipalVisibility[municipal]=true;
  syncUI();render();renderProperties();document.querySelector('.right-scroll').scrollTop=0;persist();
 }
 
-function syncUI(){syncOriginControls();syncCurrentEditLayer();syncSnapTools();const s=project.settings,e=s.editor;for(const [id,key]of [['gridToggle','grid'],['snapToggle','snap'],['notesVisible','notesVisible'],['corridorsToggle','corridors']])$(id).checked=s[key];for(const key of ['zoneOpacity']){$(key).value=s[key];$(key+'Value').textContent=s[key]+'%'}$('baseSelect').innerHTML=[['none','无底图'],...(['qgis','satellite'].filter(k=>openedBaseImages[k]||(typeof BASEMAPS!=='undefined'&&BASEMAPS[k])).map(k=>[k,k==='qgis'?'QGIS 简图':'卫星底图'])),...project.basemaps.map(b=>[b.id,b.name])].map(([id,n])=>`<option value="${escape(id)}">${escape(n)}</option>`).join('');$('baseSelect').value=s.base;document.querySelectorAll('[data-group]').forEach(x=>{const g=x.dataset.group;x.checked=e.groups[g]!==false&&(g!=='building'||e.layers.building.visible!==false)&&(g!=='reference'||e.layers['reference:point'].visible!==false)});document.querySelectorAll('[data-layer-key]').forEach(row=>{row.querySelector('[data-layer-visible]').checked=e.layers[row.dataset.layerKey].visible});syncMunicipalControls();document.querySelectorAll('[data-category]').forEach(b=>b.classList.toggle('active',activeLayer.key===b.dataset.category));}
+function syncUI(){syncOriginControls();syncCurrentEditLayer();syncSnapTools();const s=project.settings,e=s.editor;$('roadGridToggle').checked=e.roadGrid;$('shapeCentersToggle').checked=e.showShapeCenters!==false;for(const [id,key]of [['gridToggle','grid'],['snapToggle','snap'],['notesVisible','notesVisible'],['corridorsToggle','corridors']])$(id).checked=s[key];for(const key of ['zoneOpacity']){$(key).value=s[key];$(key+'Value').textContent=s[key]+'%'}$('baseSelect').innerHTML=[['none','无底图'],...(['qgis','satellite'].filter(k=>openedBaseImages[k]||(typeof BASEMAPS!=='undefined'&&BASEMAPS[k])).map(k=>[k,k==='qgis'?'QGIS 简图':'卫星底图'])),...project.basemaps.map(b=>[b.id,b.name])].map(([id,n])=>`<option value="${escape(id)}">${escape(n)}</option>`).join('');$('baseSelect').value=s.base;document.querySelectorAll('[data-group]').forEach(x=>{const g=x.dataset.group;x.checked=e.groups[g]!==false&&(g!=='building'||e.layers.building.visible!==false)&&(g!=='reference'||e.layers['reference:point'].visible!==false)});document.querySelectorAll('[data-layer-key]').forEach(row=>{const layers=roadCategoryLayers(row.dataset.layerKey).map(k=>e.layers[k]);const field=row.querySelector('[data-layer-visible]');field.checked=layers.some(l=>l.visible);field.indeterminate=field.checked&&layers.some(l=>!l.visible)});syncMunicipalControls();document.querySelectorAll('[data-category]').forEach(b=>b.classList.toggle('active',activeLayer.key===b.dataset.category));}
 
 function renderDistricts(visible){for(const f of visible.filter(f=>f.kind==='district')){const displayColor=featureDisplayColor(project,f);node('path',{d:featurePath(f,true),fill:polygonFill(f,displayColor),'fill-rule':'evenodd','fill-opacity':f.level==='small'?.09:.025,stroke:displayColor,'stroke-width':1.8,'vector-effect':'non-scaling-stroke','stroke-dasharray':`${f.level==='small'?4:10} 5`,'data-id':f.id},mapElement('districtShapes'));if(labelsVisibleInEditor(project,f)){const text=label(f.name,interiorPoint(f.points),displayColor,mapElement('districtShapes'),f.level==='small'?11:14);if(f.level==='tile'&&f.id!==selected){text.setAttribute('data-min-zoom',3);text.style.display=view.scale/fitScale>3?'':'none';}}}}
 function renderMunicipalMarker(host,f,id,point,color,outline=false){
@@ -1085,6 +1469,7 @@ function render(){
  snapIndex=null;assetSnapIndex=null;roadSegmentIndex=null;referenceTargets=null;
  syncOriginControls();viewportScheduler.cancel();setMapLoading(false);featureViewportIndex=null;renderedWindow=null;updateView();
  renderMap();
+ renderRoadGridOverlay();
  renderedScale=view.scale;
  renderDraft();renderSelection();renderMasterPlan();
 }
@@ -1100,11 +1485,33 @@ function renderSelection(){
   else node('path',{...outline,d:featurePath(f,isPolygonFeature(f)),'stroke-linejoin':'round'},host);
   if(multiple)continue;
   if(f.shape){
-   const geometry=editorShape(f.shape.type,f.shape.controls,isPolygonFeature(f));
+   const geometry=editorShape(f.shape.type,f.shape.controls,isPolygonFeature(f),f.shape);
    drawGeometryGuides(geometry,host);
    if(editable)for(const [index,p] of f.shape.controls.entries()){
     const handle=node('circle',{cx:p[0],cy:p[1],screen:{r:5},fill:'#fff',stroke:'#495d8b','stroke-width':1.8,'vector-effect':'non-scaling-stroke','data-shape-control':index,'data-id':f.id,cursor:'move'},host);
-    node('title',{},handle).textContent=EDITOR_SHAPES[f.shape.type].steps[index];
+    node('title',{},handle).textContent=EDITOR_SHAPES[f.shape.type].steps[index]||'经过点 '+index;
+   }
+   if(editable&&['triangle','hexagon','rectangle','square'].includes(f.shape.type)){
+    const count=['triangle','hexagon'].includes(f.shape.type)?f.points.length-Number(!isPolygonFeature(f)):4;
+    for(let index=0;index<count;index++){
+     const p=f.points[index];
+     if(f.shape.controls.some(control=>distance(control,p)<1e-4))continue;
+     const anchor=node('circle',{cx:p[0],cy:p[1],screen:{r:4},fill:'#fff',stroke:'#495d8b','stroke-width':1.5,
+      'vector-effect':'non-scaling-stroke','data-shape-anchor':index,'data-id':f.id,cursor:'crosshair'},host);
+     node('title',{},anchor).textContent='固定顶点 '+(index+1);
+    }
+   }
+   if(editable&&shapePin?.id===f.id){
+    node('circle',{cx:shapePin.point[0],cy:shapePin.point[1],screen:{r:9},fill:'none',stroke:'#b96531',
+     'stroke-width':2,'vector-effect':'non-scaling-stroke','pointer-events':'none','data-shape-pin':''},host);
+   }
+   if(editable&&project.settings.editor.geometryGuides&&geometry?.handles){
+    for(const [index,p] of geometry.handles.entries()){
+     const control=f.shape.controls[index],at=distance(p,control)<1e-5?[control[0]+12/view.scale,control[1]]:p;
+     const handle=node('circle',{cx:at[0],cy:at[1],screen:{r:3.5},fill:'#495d8b',stroke:'#fff',
+      'stroke-width':1.2,'vector-effect':'non-scaling-stroke','data-shape-tangent':index,'data-id':f.id,cursor:'move'},host);
+     node('title',{},handle).textContent='调整切线';
+    }
    }
   }else if(f.assetPlacement){
    if(labelsVisibleInEditor(project,f))label(f.name,[f.poi[0],f.poi[1]-f.assetPlacement.lot[1]/2],'#315b65',host,11,-12);
@@ -1132,7 +1539,8 @@ function setTool(next,{keepAssetPanel=false,redraw=true}={}){
   assetSelection=null;assetHover=null;
   if(!keepAssetPanel)assetPanelMode='properties';
  }
- tool=next;draft=[];hover=null;snapPoint=null;referenceFeedback=null;selectedNode=null;
+ roadDraftScheduler.cancel();drawingPress=null;shapePin=null;
+ tool=next;draft=[];hover=null;snapPoint=null;roadFeedback=null;referenceFeedback=null;selectedNode=null;
  if(next!=='select'&&next!=='box'){selected=null;selectedGroup=null;}
  for(const [id,t]of [['selectTool','select'],['boxSelectTool','box'],['panTool','pan'],['measureTool','measure']]){
   $(id).classList.toggle('active',next===t);$(id).setAttribute('aria-pressed',String(next===t));
@@ -1140,7 +1548,7 @@ function setTool(next,{keepAssetPanel=false,redraw=true}={}){
  viewport.style.cursor=next==='pan'?'grab':next==='select'?'default':'crosshair';
  $('finishBtn').disabled=true;$('cancelBtn').hidden=true;
  updateStatus();
- if(redraw){if(project.proposal)render();else{renderDraft();renderSelection();}renderProperties();}
+ if(redraw){if(project.proposal)render();else{renderRoadGridOverlay();renderDraft();renderSelection();}renderProperties();}
 }
 function drawOnLayer(key){
  if(project.settings.editor.layers[key].locked){toast('请先解锁图层');return;}
@@ -1149,16 +1557,18 @@ function drawOnLayer(key){
 }
 function drawingKind(){
  const key=activeLayer.key;
+ if(roadCategory(key))return 'road';
  if(!project.settings.editor.layers[key]||GROUPS.some(([id])=>id===key)||activeMunicipalClass||/^(route|terrain|zoning):/.test(key))return '';
  return key==='road:interchange'?'interchange':key.split(':')[0];
 }
 function drawingShapeOptions(kind){
  if(!kind||kind==='reference'||kind==='building'&&buildingGeometry==='point')return [];
- return [['free',kind==='road'?'自由折线':'自由多边形'],...Object.entries(EDITOR_SHAPES).filter(([key])=>key!=='line'||kind==='road').map(([key,shape])=>[key,shape.name])];
+ return [['free',kind==='road'?'自由折线':'自由多边形'],...Object.entries(EDITOR_SHAPES)
+  .filter(([key])=>kind==='road'||key!=='line'&&!roadShape(key)).map(([key,shape])=>[key,shape.name])];
 }
 function beginDrawing(){
  const kind=drawingKind();if(!kind)return;
- const editor=project.settings.editor,layer=editor.layers[activeLayer.key];
+ const editor=project.settings.editor,layer=editor.layers[kind==='road'?'road:'+roadType:activeLayer.key];
  if(layer.locked){toast('请先解锁图层');return;}
  if(!layer.visible||editor.groups[groupForLayer(activeLayer.key)]===false){toast('请先显示当前图层');return;}
  if(!drawingShapeOptions(kind).some(([key])=>key===drawingShape))drawingShape='free';
@@ -1168,25 +1578,23 @@ function finish(){
  if(tool==='measure'){if(draft.length>=2)toast(fmt(length(draft)));return;}
  const kind=drawingKind();
  if(!kind||tool!==kind)return;
- const editor=project.settings.editor,layer=editor.layers[activeLayer.key];
+ const editor=project.settings.editor,layer=editor.layers[kind==='road'?'road:'+roadType:activeLayer.key];
  if(layer.locked||!layer.visible||editor.groups[groupForLayer(activeLayer.key)]===false){toast('请显示并解锁当前图层');return;}
  const min=kind==='road'?2:kind==='reference'||kind==='building'&&buildingGeometry==='point'?1:3;
  let geometry=null;
  if(shapeDrawing()){
-  if(draft.length<EDITOR_SHAPES[drawingShape].steps.length)return;
-  geometry=editorShape(drawingShape,draft,kind!=='road');
-  if(!geometry){toast('请调整控制点，图形尺寸至少为 1 米');return;}
+  if(!roadDraftReady())return;
+  geometry=draftGeometry(draft);
+  if(!geometry){toast('请调整控制点和尺寸后再完成');return;}
   if(!geometry.points.every(inMap)||!geometry.controls.every(inMap)){toast('图形超出地图边界，请调整控制点');return;}
  }else if(draft.length<min)return;
  const type=kind==='reference'?'point':kind==='road'?roadType:kind==='building'?buildingType:zoneType;
- const name=kind==='reference'?'参考点':kind==='road'?roadInfo(type).name:kind==='zone'?zoneInfo(type)[1]:kind==='district'?layerName(activeLayer.key):kind==='building'?BUILDINGS.find(b=>b[0]===type)[1]:'立交预留';
+ const name=kind==='reference'?'参考点':kind==='road'?(roadDrawing.template?.name||roadInfo(type).name):kind==='zone'?zoneInfo(type)[1]:kind==='district'?layerName(activeLayer.key):kind==='building'?BUILDINGS.find(b=>b[0]===type)[1]:'立交预留';
  const f={id:crypto.randomUUID(),kind,type,name,notes:'',points:structuredClone(geometry?.points||draft),source:activeLayer.source};
- if(geometry)f.shape={type:drawingShape,controls:structuredClone(geometry.controls)};
+ if(geometry)f.shape=structuredClone({type:drawingShape,controls:geometry.controls,
+  ...(geometry.sweep!==undefined?{sweep:geometry.sweep}:{}),...(geometry.tangents?{tangents:geometry.tangents}:{})});
  if(kind==='reference')f.geometryType='point';
- if(kind==='road'){
-  const style=project.settings.editor.roadStyles[type];
-  Object.assign(f,{width:style.width,corridor:style.corridor,structure:type==='metro'?'tunnel':'ground'});
- }
+ if(kind==='road')Object.assign(f,roadDraftSpec());
  if(kind==='district')Object.assign(f,{level:districtLevel,color:project.settings.editor.layers[activeLayer.key]?.color||'#658c8b'});
  if(kind==='zone')f.category=zoneClass;
  if(kind==='building'){
@@ -1198,7 +1606,7 @@ function finish(){
  if(!inEditLayer(f)){toast('请先选定要绘制的图层');return;}
  if(isPolygonFeature(f)&&area(f.points)<1){toast('多边形面积太小');return;}
  try{
-  const features=kind==='road'&&(!geometry||drawingShape==='line')?draftRoadFeatures(f):[...project.features,f];
+  const features=kind==='road'&&(!geometry||drawingShape==='line'||roadShape(drawingShape))?draftRoadFeatures(f):[...project.features,f];
   validateInterchangeBounds({...project,features});
   addFeature(f,features);syncUI();
  }catch(error){toast(error.message);}
@@ -1224,23 +1632,100 @@ function renderReferenceCoordinates(host,f,disabled){
   if(commitGeometryChange(f,{...f,points:[point]}))changed();
  };
 }
-function renderProperties(){if(inspectorMode!=='properties')return;syncAssetPanelTabs();const host=$('propertiesPanel'),f=getSelected();if(assetPanelMode==='assets'){renderAssetLibrary(host);return;}
+function roadObjectProperties(f,disabled,isLocked){
+ const roadColor=f.color||networkDisplay(f,project.settings.editor,view.scale).color;
+ const districts=project.features.filter(x=>x.kind==='district'&&x.level!=='tile');
+ const roadTypes=ROADS.filter(r=>r.id!=='bus'||f.type==='bus');
+ const row=(name,field)=>`<label class="road-property-row"><span>${name}</span>${field}</label>`;
+ const scope=project.features.filter(x=>x.kind==='interchange');
+ return `<button id="backLayer" class="back-button">← 返回图层对象列表</button>
+  <div class="road-object-title"><h2 class="property-title">${escape(f.name)}</h2><span>${escape(layerName(layerKey(f)))}${isLocked?' · 只读':''}</span></div>
+  ${row('名称',`<input id="editName" type="text" value="${escape(f.name)}" maxlength="300" ${disabled}>`)}
+  ${row('显示颜色',`<input id="editColor" type="color" value="${roadColor}" ${disabled}>`)}
+  ${row('所属片区',`<select id="editDistrict" ${disabled}>${options([['','未归属'],...districts.map(x=>[x.id,x.name])],f.districtId||'')}</select>`)}
+  ${row('路网等级 / 分类',`<select id="editType" ${disabled}>${options(roadTypes.map(r=>[r.id,r.name]),f.type)}</select>`)}
+  <div class="road-dimension-row">
+   ${row('路宽 m',`<input id="editWidth" type="number" min="1" max="1000" step="any" value="${f.width}" ${disabled}>`)}
+   ${row('走廊 m',`<input id="editCorridor" type="number" min="1" max="2000" step="any" value="${f.corridor}" ${disabled}>`)}
+  </div>
+  <div class="road-property-row"><span>结构</span><div class="road-object-icons">${ROAD_STRUCTURES.map(([value,title])=>
+   `<button type="button" data-road-object="structure" data-value="${value}" title="${title}" aria-label="${title}" aria-pressed="${value===f.structure}" ${disabled}>${roadToolIcon(roadSymbols[value])}</button>`).join('')}</div></div>
+  ${networkCrossingFields(f,disabled)}
+  <p class="road-centerline">中心线 ${fmt(geometryParts(f).reduce((n,points)=>n+length(points),0))}</p>
+  ${isPolygonFeature(f)?row('填充',`<select id="editFill" ${disabled}>${options([['solid','纯色'],['hatch','斜线'],['dots','点状']],f.fillStyle||'solid')}</select>`):''}
+  ${row('限定立交范围',`<select id="editScope" ${disabled}>${options([['','不限定'],...scope.map(x=>[x.id,x.name])],f.interchangeId||'')}</select>`)}
+  <label id="roadNotes" class="field-label">备注<textarea id="editNotes" rows="3" maxlength="20000" ${disabled}>${escape(f.notes)}</textarea></label>
+  <button id="deleteObject" class="danger-button" ${disabled}>${selectedNode!==null?'删除选中节点':'删除对象'}</button>`;
+}
+function renderProperties(){if(inspectorMode!=='properties')return;syncAssetPanelTabs();const host=$('propertiesPanel'),f=getSelected();if(assetPanelMode==='assets'){
+ renderAssetLibrary(host);
+ const back=document.createElement('button');back.className='back-button asset-to-layer';back.textContent='← 返回图层';
+ back.onclick=()=>$('propertiesTab').click();host.prepend(back);
+ return;
+}
  document.querySelector('.right-panel').classList.add('has-selection');
  const selection=getSelectedFeatures();if(selection.length>1){renderBatchProperties(host,selection);return;}
  if(f?.assetPlacement){renderPlacedAssetProperties(host,f);renderOriginControls(host,f);return;}if(!f){renderLayerProperties(host);return;}
  const municipal=municipalClass(f),isRoad=f.kind==='road',poly=isPolygonFeature(f),isLocked=!canEditFeature(f),disabled=isLocked?'disabled':'';const fields=`<label class="field-label">名称</label><input id="editName" type="text" value="${escape(f.name)}" maxlength="300" ${disabled}><label class="field-label">显示颜色</label><input id="editColor" type="color" value="${(municipal?featureDisplayColor(project,f):f.color)||(isRoad||f.kind==='route'?networkDisplay(f,project.settings.editor,view.scale).color:f.kind==='zone'?classInfo(f)[2]:'#668b85')}" ${disabled}>`;
- host.innerHTML=`<button id="backLayer" class="back-button">← 返回图层对象列表</button><div class="object-kind municipal-object-kind">${municipal?municipalLegendIcon(municipal)+escape(municipalMarkerStyle(municipal).name):escape(layerName(layerKey(f)))}${isLocked?' · 只读':''}</div><h2 class="property-title">${escape(f.name)}</h2><p class="property-hint">${isLocked?escape(editBlockReason(f)):f.shape?'拖动控制点调整图形。':f.geometryType==='point'?'拖动点位调整位置。':'拖动节点调整边界，双击边缘增加节点。'}${selectedNode!==null?'当前节点 '+(selectedNode.index+1):''}</p>${fields}${['road','zone','building'].includes(f.kind)?`<label class="field-label">所属片区</label><select id="editDistrict" ${disabled}>${options([['','未归属'],...project.features.filter(x=>x.kind==='district'&&x.level!=='tile').map(x=>[x.id,x.name])],f.districtId||'')}</select>`:''}${isRoad?`<label class="field-label">路网等级 / 分类</label><select id="editType" ${disabled}>${options(ROADS.filter(r=>r.id!=='bus'||f.type==='bus').map(r=>[r.id,r.name]),f.type)}</select><div class="two-fields"><label class="field-label">路宽 m<input id="editWidth" type="number" min="1" max="1000" value="${f.width}" ${disabled}></label><label class="field-label">走廊 m<input id="editCorridor" type="number" min="1" max="2000" value="${f.corridor}" ${disabled}></label></div><label class="field-label">结构</label><select id="editStructure" ${disabled}>${options([['ground','地面'],['elevated','高架'],['bridge','桥梁'],['tunnel','地下 / 隧道']],f.structure)}</select>${networkCrossingFields(f,disabled)}`:''}${f.kind==='district'?`<label class="field-label">片区等级</label><select id="editLevel" ${disabled}>${options([['large','大片区'],['small','小片区'],['tile','游戏地块']],f.level||'large')}</select>${f.level==='small'?`<label class="field-label">所属大片区</label><select id="editParent" ${disabled}>${options([['','未归属'],...project.features.filter(x=>x.kind==='district'&&(x.level||'large')==='large'&&x.id!==f.id).map(x=>[x.id,x.name])],f.parentId||'')}</select>`:''}`:''}${f.kind==='zone'?`<label class="field-label">区块大类</label><select id="editCategory" ${disabled}>${options(BLOCK_CLASSES,blockClass(f))}</select><label class="field-label">详细用途</label><select id="editType" ${disabled}>${ZONES.map(([g,zs])=>`<optgroup label="${g}">${options(zs,f.type)}</optgroup>`).join('')}</select><label class="field-label">标签（逗号分隔）</label><input id="editTags" type="text" maxlength="1000" value="${escape(f.tags||'')}" ${disabled}>`:''}${f.kind==='building'?`<label class="field-label">建筑功能</label><select id="editType" ${disabled}>${options(BUILDINGS,buildingCategory(f.type))}</select><label class="field-label">服务等级 / 层级</label><input id="editService" type="text" maxlength="100" value="${escape(f.serviceLevel||'基层')}" ${disabled}>`:''}${poly?`<label class="field-label">填充</label><select id="editFill" ${disabled}>${options([['solid','纯色'],['hatch','斜线'],['dots','点状']],f.fillStyle||'solid')}</select><div class="metric-box"><small>面积</small><strong>${fmtArea(area(f.points))}</strong></div>`:''}${isRoad?`<p class="muted">中心线 ${fmt(length(f.points))}</p>`:''}${f.kind==='reference'?'':`<label class="field-label">限定立交范围</label><select id="editScope" ${disabled}>${options([['','不限定'],...project.features.filter(x=>x.kind==='interchange'&&x.id!==f.id).map(x=>[x.id,x.name])],f.interchangeId||'')}</select>`}<label class="field-label">备注</label><textarea id="editNotes" rows="4" maxlength="20000" ${disabled}>${escape(f.notes)}</textarea>${f.kind==='interchange'?'<div class="dialog-actions"><button id="detailManual">框内细化</button></div>':''}<button id="deleteObject" class="danger-button" ${disabled}>${selectedNode!==null?'删除选中节点':'删除对象'}</button>`;
+ host.innerHTML=isRoad?roadObjectProperties(f,disabled,isLocked):`<button id="backLayer" class="back-button">← 返回图层对象列表</button><div class="object-kind municipal-object-kind">${municipal?municipalLegendIcon(municipal)+escape(municipalMarkerStyle(municipal).name):escape(layerName(layerKey(f)))}${isLocked?' · 只读':''}</div><h2 class="property-title">${escape(f.name)}</h2><p class="property-hint">${isLocked?escape(editBlockReason(f)):f.shape?'拖动控制点调整图形。':f.geometryType==='point'?'拖动点位调整位置。':'拖动节点调整边界，双击边缘增加节点。'}${selectedNode!==null?'当前节点 '+(selectedNode.index+1):''}</p>${fields}${['road','zone','building'].includes(f.kind)?`<label class="field-label">所属片区</label><select id="editDistrict" ${disabled}>${options([['','未归属'],...project.features.filter(x=>x.kind==='district'&&x.level!=='tile').map(x=>[x.id,x.name])],f.districtId||'')}</select>`:''}${f.kind==='district'?`<label class="field-label">片区等级</label><select id="editLevel" ${disabled}>${options([['large','大片区'],['small','小片区'],['tile','游戏地块']],f.level||'large')}</select>${f.level==='small'?`<label class="field-label">所属大片区</label><select id="editParent" ${disabled}>${options([['','未归属'],...project.features.filter(x=>x.kind==='district'&&(x.level||'large')==='large'&&x.id!==f.id).map(x=>[x.id,x.name])],f.parentId||'')}</select>`:''}`:''}${f.kind==='zone'?`<label class="field-label">区块大类</label><select id="editCategory" ${disabled}>${options(BLOCK_CLASSES,blockClass(f))}</select><label class="field-label">详细用途</label><select id="editType" ${disabled}>${ZONES.map(([g,zs])=>`<optgroup label="${g}">${options(zs,f.type)}</optgroup>`).join('')}</select><label class="field-label">标签（逗号分隔）</label><input id="editTags" type="text" maxlength="1000" value="${escape(f.tags||'')}" ${disabled}>`:''}${f.kind==='building'?`<label class="field-label">建筑功能</label><select id="editType" ${disabled}>${options(BUILDINGS,buildingCategory(f.type))}</select><label class="field-label">服务等级 / 层级</label><input id="editService" type="text" maxlength="100" value="${escape(f.serviceLevel||'基层')}" ${disabled}>`:''}${poly?`<label class="field-label">填充</label><select id="editFill" ${disabled}>${options([['solid','纯色'],['hatch','斜线'],['dots','点状']],f.fillStyle||'solid')}</select><div class="metric-box"><small>面积</small><strong>${fmtArea(area(f.points))}</strong></div>`:''}${f.kind==='reference'?'':`<label class="field-label">限定立交范围</label><select id="editScope" ${disabled}>${options([['','不限定'],...project.features.filter(x=>x.kind==='interchange'&&x.id!==f.id).map(x=>[x.id,x.name])],f.interchangeId||'')}</select>`}<label class="field-label">备注</label><textarea id="editNotes" rows="4" maxlength="20000" ${disabled}>${escape(f.notes)}</textarea>${f.kind==='interchange'?'<div class="dialog-actions"><button id="detailManual">框内细化</button></div>':''}<button id="deleteObject" class="danger-button" ${disabled}>${selectedNode!==null?'删除选中节点':'删除对象'}</button>`;
  renderOriginControls(host,f);
  $('backLayer').onclick=()=>selectFeature(null);
  if(f.kind==='reference')renderReferenceCoordinates(host,f,disabled);
+ if(isRoad)for(const button of host.querySelectorAll('[data-road-object]'))button.onclick=()=>{
+  const next={...f};
+  if(button.dataset.roadObject==='structure')next.structure=button.dataset.value;
+  else if(button.dataset.value==='')delete next.stackLevel;
+  else next.stackLevel=Number(button.dataset.value);
+  try{if(commitFeatureEdit(f,next))changed();}catch(error){toast(error.message);}
+ };
+ if(isRoad&&roadCategory('road:'+f.type)&&f.geometryType!=='polygon'){
+  const presets=roadTemplates('road:'+f.type);
+  const field=document.createElement('label');field.className='field-label';
+  field.innerHTML=`应用道路预置<select id="editRoadPreset" ${disabled}><option value="">选择预置</option>${roadPresetOptions(presets,'')}</select>`;
+  host.insertBefore(field,$('deleteObject'));
+  $('editRoadPreset').onchange=e=>{
+   const preset=presets.find(p=>p.key===e.target.value);
+   if(!preset)return;
+   const attributes={...f.attributes,...presetRoadAttributes(preset)};
+   const next={...f,type:preset.type,width:preset.width,corridor:preset.corridor,structure:preset.structure,
+    zoningSide:preset.side,attributes};
+   delete next.stackLevel;
+   if(next.outlineParts)next.outlineDetached=true;
+   try{if(commitFeatureEdit(f,next)){buildLayers();changed();}}
+   catch(error){toast(error.message);renderProperties();}
+  };
+ }
+ if(roadGridSides({...f,zoningSide:'both'})!=='none'){
+  const fields=document.createElement('label');fields.className='field-label';
+  fields.innerHTML=`道路分区格<select id="editRoadGridSide" ${disabled}>${options(ROAD_GRID_SIDES,roadGridSides(f))}</select>`;
+  host.insertBefore(fields,$('deleteObject'));
+ }
  if(f.shape){
   const shapeTools=document.createElement('div');shapeTools.className='shape-draw-controls';
-  shapeTools.innerHTML=`<p class="muted">${EDITOR_SHAPES[f.shape.type].name} · 拖动地图上的控制点调整</p><button id="detachEditorShape" ${disabled}>转为自由节点</button>`;
+  shapeTools.innerHTML=`${isRoad?'':'<p class="muted">'+EDITOR_SHAPES[f.shape.type].name+'</p>'}<button id="detachEditorShape" ${disabled}>转为自由节点</button>`;
   host.insertBefore(shapeTools,$('deleteObject'));
+  const dimensions=editorShapeDimensions(f.shape.type,f.shape.controls);
+  if(dimensions.length&&!isLocked){
+   const index=['triangle','hexagon'].includes(f.shape.type)?1:0;
+   const anchor=shapePin?.id===f.id?shapePin:{point:f.shape.controls[index],label:EDITOR_SHAPES[f.shape.type].steps[index]};
+   shapeTools.insertAdjacentHTML('afterbegin',`<form class="shape-size-form"><p class="muted">固定${escape(anchor.label)} · 点击地图上的控制点或边更换</p>
+    <div class="two-fields">${dimensions.map(([name,value])=>`<label class="field-label">${name} m<input type="number" min="1" step="any" value="${Math.round(value*1000)/1000}" required></label>`).join('')}</div>
+    <button type="submit" class="wide-button">应用尺寸</button></form>`);
+   shapeTools.querySelector('form').onsubmit=event=>{
+    event.preventDefault();
+    const values=[...event.currentTarget.querySelectorAll('input')].map(input=>input.valueAsNumber);
+    const geometry=resizeEditorDimensions(f.shape.type,f.shape.controls,anchor.point,values,isPolygonFeature(f),f.shape);
+    if(!geometry||!geometry.points.every(inMap)||!geometry.controls.every(inMap)){toast('请检查尺寸比例和地图范围');return;}
+    const next={...f,points:geometry.points,shape:{...f.shape,controls:geometry.controls}};
+    if(next.outlineParts)next.outlineDetached=true;
+    if(commitGeometryChange(f,next))changed();
+   };
+  }
   $('detachEditorShape').onclick=()=>{const next={...f};delete next.shape;if(commitGeometryChange(f,next)){selectedNode=null;changed();}};
  }
  const bind=(id,prop,convert=x=>x)=>{const el=$(id);if(!el)return;el.onchange=()=>{const target=structuredClone(f);target[prop]=convert(el.value);if(prop==='name')target.name=target.name.trim()||f.name;if(prop==='width'){target.corridor=Math.max(target.corridor,target.width);if(target.outlineParts)target.outlineDetached=true;}if(prop==='level'&&target.level==='large'){delete target.parentId;}if(prop==='level'&&target.level==='small'&&project.features.some(x=>x.parentId===f.id)){toast('请先调整下属小片区的归属');renderProperties();return}try{commitFeatureEdit(f,target);buildLayers();syncUI();render();renderProperties();persist()}catch(e){toast(e.message);renderProperties()}}};
- for(const [id,prop]of [['editDistrict','districtId'],['editName','name'],['editColor','color'],['editType','type'],['editStructure','structure'],['editLevel','level'],['editParent','parentId'],['editCategory','category'],['editTags','tags'],['editService','serviceLevel'],['editFill','fillStyle'],['editNotes','notes'],['editScope','interchangeId']])bind(id,prop);bind('editWidth','width',Number);bind('editCorridor','corridor',Number);bind('editStackLevel','stackLevel',v=>v===''?undefined:Number(v));$('deleteObject').onclick=deleteSelected;
+ for(const [id,prop]of [['editDistrict','districtId'],['editName','name'],['editColor','color'],['editType','type'],['editLevel','level'],['editParent','parentId'],['editCategory','category'],['editTags','tags'],['editService','serviceLevel'],['editFill','fillStyle'],['editNotes','notes'],['editScope','interchangeId']])bind(id,prop);bind('editWidth','width',Number);bind('editCorridor','corridor',Number);$('deleteObject').onclick=deleteSelected;
+ bind('editRoadGridSide','zoningSide');
  renderObjectAttributes(host,f,isLocked);
  if(f.kind==='district')renderDistrictStatistics(host,f);
  for(const [id,source]of [['detailManual','manual']])if($(id))$(id).onclick=()=>{scopeId=f.id;activateLayer('road:secondary',source)};
@@ -1271,11 +1756,11 @@ function renderDistrictStatistics(host,district){
 function focusObject(f){const xs=f.points.map(p=>p[0]),ys=f.points.map(p=>p[1]),r=viewport.getBoundingClientRect(),w=Math.max(...xs)-Math.min(...xs),h=Math.max(...ys)-Math.min(...ys);view={cx:(Math.max(...xs)+Math.min(...xs))/2,cy:(Math.max(...ys)+Math.min(...ys))/2,scale:Math.min(r.width/(w+500),r.height/(h+500),fitScale*15)};scheduleMapNavigation();}
 function widthModeField(id,value){return '<label class="field-label">道路宽度显示</label><select id="'+id+'"><option value="actual" '+(value==='actual'?'selected':'')+'>实际宽度（按米）</option><option value="overview" '+(value==='overview'?'selected':'')+'>概览加粗（最小 1 像素）</option></select>';}
 function openNetworkSettings(){const e=project.settings.editor,styles=e.roadStyles;
- $('roadDefaults').innerHTML=widthModeField('networkWidthMode',e.widthMode)+'<div class="two-fields"><label class="field-label">铁路基准黑／白段长 (m)<input id="networkRailSegment" type="number" min="2" max="200" value="'+e.railSegment+'"></label><label class="field-label">运营线路宽度 (m)<input id="networkRouteWidth" type="number" min="0.25" max="6" step="0.25" value="'+e.routeWidth+'"></label></div><div class="defaults-row network-palette"><b>分类</b><b>地面</b><b>高架</b><b>隧道</b><b>新路宽 m</b><b>走廊 m</b></div>'+ROADS.filter(r=>r.id!=='bus').map(r=>'<div class="defaults-row network-palette" data-default-road="'+r.id+'"><span>'+r.name+'</span>'+['color','elevatedColor','tunnelColor'].map((k,i)=>'<input type="color" value="'+styles[r.id][k]+'" aria-label="'+r.name+['地面','高架','隧道'][i]+'颜色">').join('')+'<input type="number" min="1" max="1000" value="'+styles[r.id].width+'" aria-label="'+r.name+'默认路宽"><input type="number" min="1" max="2000" value="'+styles[r.id].corridor+'" aria-label="'+r.name+'走廊"></div>').join('');
+ $('roadDefaults').innerHTML=widthModeField('networkWidthMode',e.widthMode)+'<div class="two-fields"><label class="field-label">铁路基准黑／白段长 (m)<input id="networkRailSegment" type="number" min="2" max="200" value="'+e.railSegment+'"></label><label class="field-label">运营线路宽度 (m)<input id="networkRouteWidth" type="number" min="0.25" max="6" step="0.25" value="'+e.routeWidth+'"></label></div><div class="defaults-row network-palette"><b>分类</b><b>地面</b><b>高架</b><b>隧道</b></div>'+ROADS.filter(r=>r.id!=='bus').map(r=>'<div class="defaults-row network-palette" data-default-road="'+r.id+'"><span>'+r.name+'</span>'+['color','elevatedColor','tunnelColor'].map((k,i)=>'<input type="color" value="'+styles[r.id][k]+'" aria-label="'+r.name+['地面','高架','隧道'][i]+'颜色">').join('')+'</div>').join('');
  $('structureFilters').innerHTML=[['ground','地面'],['elevated','高架'],['bridge','桥梁'],['tunnel','隧道']].map(([v,n])=>'<label class="check-row"><input data-structure="'+v+'" type="checkbox" '+(e.structures[v]?'checked':'')+'>显示'+n+'</label>').join('');$('networkDialog').showModal();
 }
 const readStyleNumber=(id)=>Number($(id).value);
-$('saveNetworkSettings').onclick=()=>{const next=structuredClone(project),e=next.settings.editor;for(const row of document.querySelectorAll('[data-default-road]')){const [c,h,t,w,b]=row.querySelectorAll('input');e.roadStyles[row.dataset.defaultRoad]={color:c.value,elevatedColor:h.value,tunnelColor:t.value,width:Number(w.value),corridor:Number(b.value)}}e.widthMode=$('networkWidthMode').value;e.railSegment=readStyleNumber('networkRailSegment');e.routeWidth=readStyleNumber('networkRouteWidth');for(const el of document.querySelectorAll('[data-structure]'))e.structures[el.dataset.structure]=el.checked;try{const valid=prepareEditor(next);checkpoint();project=valid;$('networkDialog').close();buildLayers();changed()}catch(e){toast(e.message)}};
+$('saveNetworkSettings').onclick=()=>{const next=structuredClone(project),e=next.settings.editor;for(const row of document.querySelectorAll('[data-default-road]')){const [c,h,t]=row.querySelectorAll('input');Object.assign(e.roadStyles[row.dataset.defaultRoad],{color:c.value,elevatedColor:h.value,tunnelColor:t.value})}e.widthMode=$('networkWidthMode').value;e.railSegment=readStyleNumber('networkRailSegment');e.routeWidth=readStyleNumber('networkRouteWidth');for(const el of document.querySelectorAll('[data-structure]'))e.structures[el.dataset.structure]=el.checked;try{const valid=prepareEditor(next);checkpoint();project=valid;$('networkDialog').close();buildLayers();changed()}catch(e){toast(e.message)}};
 $('baseSelect').onchange=e=>{project.settings.base=e.target.value;changed()};$('baseImportBtn').onclick=()=>$('baseFile').click();
 const readData=file=>new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(Error('读取图片失败'));r.readAsDataURL(file)});
 const loadImage=src=>new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(Error('图片解码失败'));img.src=src});
@@ -1374,7 +1859,7 @@ $('confirmPngBtn').onclick=async()=>{
 bindMapScrollbars();buildLayers();syncUI();updateUndo();new ResizeObserver(()=>{const r=viewport.getBoundingClientRect(),next=Math.min(r.width/SIZE,r.height/SIZE)*.92;view.scale*=next/fitScale;fitScale=next;render()}).observe(viewport);fit();renderProperties();updateSaveStatus();if(initialTerrainCorrection.changedIds.length){saveBrowser();setTimeout(()=>toast('地形与水体已更正为 saint 数据，规划对象保留'),500);}
 
 $('newProjectBtn').onclick=newProject;
-function layerObjects(key){return project.features.filter(f=>GROUPS.some(([id])=>id===key)?groupForLayer(layerKey(f))===key:layerKey(f)===key)}
+function layerObjects(key){return project.features.filter(f=>GROUPS.some(([id])=>id===key)?groupForLayer(layerKey(f))===key:roadCategoryLayers(key).includes(layerKey(f)))}
 function topographicVisible(){
  const e=project.settings.editor;
  return e.groups.terrain!==false&&e.layers['terrain:topographic'].visible;
@@ -1603,47 +2088,262 @@ function renderObjectAttributes(host,f,isLocked){
  const fields=fieldsForLayer(layerKey(f));if(!fields.length)return;
  const derived=key=>['Name','Color'].includes(key)||key==='Area'&&isPolygonFeature(f)||f.kind==='road'&&['Width','Length','Form'].includes(key);
  const section=document.createElement('div');section.className='object-attributes';
- section.innerHTML=`${f.kind==='building'?`<details class="attribute-schema" open><summary>轮廓与 POI 点位</summary><p class="muted">${isPolygonFeature(f)?'建筑轮廓：'+f.points.length+' 个节点':'POI 点对象：1 个位置'}</p><div class="two-fields"><label class="field-label">POI X (m)<input id="editPoiX" type="number" min="0" max="${SIZE}" step="any" value="${f.poi?.[0]??(f.geometryType==='point'?f.points[0][0]:'')}" ${isLocked?'disabled':''}></label><label class="field-label">POI Y (m)<input id="editPoiY" type="number" min="0" max="${SIZE}" step="any" value="${f.poi?.[1]??(f.geometryType==='point'?f.points[0][1]:'')}" ${isLocked?'disabled':''}></label></div><button id="savePoi" class="wide-button" ${isLocked?'disabled':''}>保存 POI 位置</button></details>`:''}<details class="attribute-schema" open><summary>游戏 / Carto 属性 · ${fields.length}</summary><div class="attribute-fields">${fields.map(([key,name,type])=>`<label class="field-label">${name}<small>${key}</small><input data-attribute="${key}" aria-label="${name} ${key}" type="${type}" ${type==='number'?'step="any"':''} maxlength="20000" value="${escape(attributeValue(f,key))}" ${isLocked||derived(key)?'disabled':''}></label>`).join('')}</div><button id="saveObjectAttributes" class="wide-button" ${isLocked?'disabled':''}>保存游戏属性</button><p class="muted">空白表示未提供；修改后点击保存游戏属性。名称、颜色、面积和线路尺寸随上方属性同步。</p></details>`;
+ if(f.kind==='road')host.insertBefore($('roadNotes'),$('deleteObject'));
+ section.innerHTML=`${f.kind==='building'?`<details class="attribute-schema" open><summary>轮廓与 POI 点位</summary><p class="muted">${isPolygonFeature(f)?'建筑轮廓：'+f.points.length+' 个节点':'POI 点对象：1 个位置'}</p><div class="two-fields"><label class="field-label">POI X (m)<input id="editPoiX" type="number" min="0" max="${SIZE}" step="any" value="${f.poi?.[0]??(f.geometryType==='point'?f.points[0][0]:'')}" ${isLocked?'disabled':''}></label><label class="field-label">POI Y (m)<input id="editPoiY" type="number" min="0" max="${SIZE}" step="any" value="${f.poi?.[1]??(f.geometryType==='point'?f.points[0][1]:'')}" ${isLocked?'disabled':''}></label></div><button id="savePoi" class="wide-button" ${isLocked?'disabled':''}>保存 POI 位置</button></details>`:''}<details class="attribute-schema"><summary>游戏 / Carto 属性 · ${fields.length}</summary><div class="attribute-fields">${fields.map(([key,name,type])=>`<label class="field-label">${name}<small>${key}</small><input data-attribute="${key}" aria-label="${name} ${key}" type="${type}" ${type==='number'?'step="any"':''} maxlength="20000" value="${escape(attributeValue(f,key))}" ${isLocked||derived(key)?'disabled':''}></label>`).join('')}</div><button id="saveObjectAttributes" class="wide-button" ${isLocked?'disabled':''}>保存游戏属性</button><p class="muted">空白表示未提供；修改后点击保存游戏属性。名称、颜色、面积和线路尺寸随上方属性同步。</p></details>`;
  host.insertBefore(section,$('deleteObject'));if(f.carto){const details=document.createElement('details');details.className='attribute-schema';details.innerHTML='<summary>Carto 来源与关联轮廓</summary><p class="muted">'+escape(f.carto.layers.join(' + '))+' · '+escape(f.carto.crs)+' · '+escape(f.carto.encoding)+'</p>'+(f.carto.segments?'<p class="muted">连续道路 · '+f.carto.segments.length+' 个原始分段，分段属性与轮廓已保留；本栏显示道路公共属性及首段游戏属性。</p>':'')+(f.outlineParts?'<p class="muted">路网轮廓：'+f.outlineParts.reduce((n,p)=>n+p.length,0)+' 个节点'+(f.outlineDetached?'；中心线已编辑，原轮廓暂时隐藏':'')+'</p>':'')+(f.additionalParts?'<p class="muted">附加边界：'+f.additionalParts.length+' 组</p>':'')+['outlineAttributes','poiAttributes'].filter(k=>f[k]).map(k=>'<h4>'+(k==='outlineAttributes'?'轮廓原始属性':'POI 原始属性')+'</h4><div class="schema-list">'+Object.entries(f[k]).map(([n,v])=>'<div><span>'+escape(n)+'</span><span>'+escape(v??'')+'</span></div>').join('')+'</div>').join('');host.insertBefore(details,$('deleteObject'));}
  const commit=update=>{try{const target=structuredClone(f);update(target);commitFeatureEdit(f,target);changed()}catch(error){toast(error.message);renderProperties()}};
  $('saveObjectAttributes').onclick=()=>commit(target=>{target.attributes={...(target.attributes||{})};for(const el of section.querySelectorAll('[data-attribute]:not(:disabled)')){if(el.value==='')delete target.attributes[el.dataset.attribute];else target.attributes[el.dataset.attribute]=el.type==='number'?Number(el.value):el.value;}});
  if($('savePoi'))$('savePoi').onclick=()=>commit(target=>{const x=$('editPoiX').value,y=$('editPoiY').value;if(x===''&&y===''&&target.geometryType!=='point'){delete target.poi;return}if(x===''||y==='')throw Error('请同时填写 POI 的 X、Y 坐标');target.poi=[Number(x),Number(y)];if(target.geometryType==='point')target.points=[[...target.poi]]});
 }
-function layerPropertyTop(backLabel=''){
+function layerPropertyTop(backLabel='',drawButton=''){
  const back=backLabel?`<button id="backGroup" class="back-button">← 返回${escape(backLabel)}</button>`:'';
- return `<div class="layer-property-top">${back}<span class="object-kind">图层属性</span></div>`;
+ return back||drawButton?`<div class="layer-property-top">${back}${drawButton}</div>`:'';
+}
+function roadTemplates(categoryKey){
+ const [, ,types]=roadCategory(categoryKey);
+ const templates=new Map();
+ for(const f of project.features){
+  if(!f.carto||f.kind!=='road'||!types.includes(f.type)||f.geometryType==='polygon'||!f.attributes?.Asset)continue;
+  const {Asset,Lane,Direction}=f.attributes;
+  const structure=f.structure||'ground';
+  const key='carto:'+JSON.stringify([Asset,f.type,f.width,Lane,Direction,structure]);
+  if(!templates.has(key))templates.set(key,{key,name:String(Asset),type:f.type,width:f.width,corridor:f.corridor,
+   lanes:Math.max(0,Number(Lane)||0),direction:/^(forward|backward|one-way)$/i.test(Direction)?'one-way':'two-way',
+   structure,side:roadGridSides(f),attributes:{Asset,...(Lane!=null?{Lane}:{}),...(Direction!=null?{Direction}:{})}});
+ }
+ return [...roadPresetCatalog(customRoadPresets).filter(p=>types.includes(p.type)),
+  ...[...templates.values()].sort((a,b)=>a.width-b.width||a.name.localeCompare(b.name,'zh-CN'))];
+}
+function defaultRoadPreset(key,templates){
+ const recent=lastRoadPresets.get(key)||(key==='road:small'?'local-2':null);
+ return templates.find(t=>t.key===recent)||templates[0];
+}
+function selectRoadPreset(preset){
+ roadDrawing.template=preset;roadType=preset.type;
+ roadDrawing.structure=preset.structure;roadDrawing.side=preset.side;
+}
+function roadPresetOptions(templates,selectedKey){
+ return options(templates.map(p=>[p.key,p.name+' · '+p.width+' m'+(p.attributes?'（Carto）':'')]),selectedKey);
+}
+let editingRoadPreset=null;
+function renderRoadPresetEditor(preset){
+ editingRoadPreset=preset;
+ const catalog=roadPresetCatalog(customRoadPresets);
+ $('roadPresetList').innerHTML=ROAD_CATEGORIES.map(([key,name,types])=>
+  `<optgroup label="${name}">${roadPresetOptions(catalog.filter(p=>types.includes(p.type)),preset.key)}</optgroup>`).join('');
+ $('roadPresetList').value=catalog.some(p=>p.key===preset.key)?preset.key:'';
+ $('roadPresetType').innerHTML=ROAD_CATEGORIES.map(([,name,types])=>
+  `<optgroup label="${name}">${options(types.map(type=>[type,roadInfo(type).name]),preset.type)}</optgroup>`).join('');
+ $('roadPresetDirection').innerHTML=options(ROAD_DIRECTIONS,preset.direction);
+ $('roadPresetStructure').innerHTML=options(ROAD_STRUCTURES,preset.structure);
+ $('roadPresetSide').innerHTML=options(ROAD_GRID_SIDES,preset.side);
+ $('roadPresetName').value=preset.name;
+ $('roadPresetWidth').value=preset.width;
+ $('roadPresetCorridor').value=preset.corridor;
+ $('roadPresetLanes').value=preset.lanes;
+ $('roadPresetReset').hidden=!customRoadPresets.some(p=>p.key===preset.key);
+ $('roadPresetReset').textContent=BUILTIN_ROAD_PRESETS.some(p=>p.key===preset.key)?'恢复默认':'删除预置';
+ $('roadPresetMessage').textContent='';
+}
+function storeRoadPresets(next){
+ localStorage.setItem(roadPresetStorage,JSON.stringify(next));
+ customRoadPresets=next;
+ const current=roadDrawing.template;
+ if(current&&!current.attributes){
+  const updated=roadPresetCatalog(next).find(p=>p.key===current.key);
+  if(updated&&roadCategoryKey('road:'+updated.type)===activeLayer.key)selectRoadPreset(updated);
+  else roadDrawing.template=null;
+ }
+ renderProperties();
+ if(tool==='road'){
+  if(!roadDrawing.template)setTool('select');
+  else renderDraft();
+ }
+}
+function openRoadPresetEditor(){
+ const key=roadDrawing.template?.key,catalog=roadPresetCatalog(customRoadPresets);
+ renderRoadPresetEditor(catalog.find(p=>p.key===key)||catalog[0]);
+ $('roadPresetDialog').showModal();
+}
+$('openRoadPresets').onclick=openRoadPresetEditor;
+$('roadPresetList').onchange=e=>{
+ const preset=roadPresetCatalog(customRoadPresets).find(p=>p.key===e.target.value);
+ if(preset)renderRoadPresetEditor(preset);
+};
+$('roadPresetNew').onclick=()=>{
+ const base=BUILTIN_ROAD_PRESETS.find(p=>p.key==='local-2');
+ renderRoadPresetEditor({...base,key:crypto.randomUUID(),name:''});
+ $('roadPresetName').focus();
+};
+$('roadPresetDuplicate').onclick=()=>{
+ renderRoadPresetEditor({...editingRoadPreset,key:crypto.randomUUID(),name:editingRoadPreset.name+' 副本'});
+ $('roadPresetName').focus();
+};
+$('roadPresetForm').onsubmit=e=>{
+ e.preventDefault();
+ try{
+  const preset=validateRoadPreset({key:editingRoadPreset.key,name:$('roadPresetName').value,type:$('roadPresetType').value,
+   width:$('roadPresetWidth').valueAsNumber,corridor:$('roadPresetCorridor').valueAsNumber,lanes:$('roadPresetLanes').valueAsNumber,
+   direction:$('roadPresetDirection').value,structure:$('roadPresetStructure').value,side:$('roadPresetSide').value});
+  storeRoadPresets([...customRoadPresets.filter(p=>p.key!==preset.key),preset]);
+  renderRoadPresetEditor(preset);
+  $('roadPresetMessage').textContent='预置已保存';
+ }catch(error){$('roadPresetMessage').textContent=error.message;}
+};
+$('roadPresetReset').onclick=()=>{
+ try{
+  const key=editingRoadPreset.key;
+  storeRoadPresets(customRoadPresets.filter(p=>p.key!==key));
+  const catalog=roadPresetCatalog(customRoadPresets);
+  renderRoadPresetEditor(catalog.find(p=>p.key===key)||catalog[0]);
+  $('roadPresetMessage').textContent='预置列表已更新';
+ }catch(error){$('roadPresetMessage').textContent=error.message;}
+};
+function roadToolIcon(path){
+ return `<svg viewBox="0 0 30 22" aria-hidden="true"><path d="${path}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+function roadPresetIcon(preset){
+ const width=Math.max(7,Math.min(20,7+preset.width/3));
+ const rail=['rail','metro'].includes(preset.type),water=preset.type==='waterway',walking=preset.type==='path';
+ const ink=walking?'#4a704c':'#30404a';
+ const lanes=Math.min(8,Math.max(1,preset.lanes));
+ if(rail){
+  const pairs=preset.lanes===1?[11]:[7,15],metro=preset.type==='metro',tunnel=preset.structure==='tunnel';
+  const tracks=pairs.map(y=>`<path d="M3 ${y-1.4}H27M3 ${y+1.4}H27" stroke="${metro?'#ead5fb':'#fcf5d7'}" stroke-width="1.15"/><path d="M5 ${y-2.5}V${y+2.5}M11 ${y-2.5}V${y+2.5}M17 ${y-2.5}V${y+2.5}M23 ${y-2.5}V${y+2.5}" stroke="#fff" stroke-width=".55"/>`).join('');
+  const structure=tunnel?'<path d="M1 17V5H29V17" fill="none" stroke="#d5abe9" stroke-width="1.4" stroke-dasharray="3 2"/>':
+   preset.structure==='elevated'?'<path d="M3 19H27M8 19V22M22 19V22" stroke="#8c5d28" stroke-width="1.4"/>':'';
+  return `<svg viewBox="0 0 30 22" aria-hidden="true"><rect x="2" y="3" width="26" height="16" rx="2" fill="${metro?'#533c69':'#3d4951'}"/>${tracks}${structure}</svg>`;
+ }
+ if(water){
+  const wide=preset.width>=60,rows=wide?[6,11,16]:[11];
+  return `<svg viewBox="0 0 30 22" aria-hidden="true"><rect x="2" y="${wide?2:6}" width="26" height="${wide?18:10}" rx="2" fill="#216a8c"/>${rows.map(y=>`<path d="M4 ${y}q3 -3 6 0t6 0t6 0t4 0" stroke="#def5ff" stroke-width="1.35" fill="none"/>`).join('')}</svg>`;
+ }
+ const markings=Array.from({length:lanes-1},(_,i)=>{
+   const y=11-width/2+width*(i+1)/lanes,center=preset.direction!=='one-way'&&i+1===Math.floor(lanes/2);
+   return `<path d="M4 ${y}H26" stroke="${center?'#f9cc69':'white'}" stroke-width="${center?1.25:.9}" ${center?'':'stroke-dasharray="5 3"'}/>`;
+  }).join('');
+ const arrow=preset.direction==='one-way'?'<path d="M19 7L24 11L19 15" fill="none" stroke="white" stroke-width="1.7"/>':'';
+ const feature=/有轨电车/.test(preset.name)?'<path d="M4 10H26M4 12H26" stroke="#85ddd4" stroke-width="1"/>':
+  /公交专用/.test(preset.name)?'<path d="M4 5H26" stroke="#f9a777" stroke-width="2"/>':
+  /分道|分离|分隔/.test(preset.name)?'<path d="M3 11H27" stroke="#91c28b" stroke-width="2.4"/>':'';
+ return `<svg viewBox="0 0 30 22" aria-hidden="true"><rect x="2" y="${11-width/2}" width="26" height="${width}" rx="2" fill="${ink}"/>${markings}${arrow}${feature}</svg>`;
+}
+function roadIconGroup(title,field,choices,value,disabled){
+ const selected=choices.find(([id])=>id===value)?.[1]||'';
+ return `<div class="road-icon-section" data-road-icons><div class="road-icon-caption"><strong>${title}</strong><output data-road-icon-label>${escape(selected)}</output></div>
+  <div class="road-icon-buttons" role="group" aria-label="${title}">${choices.map(([id,name,icon])=>
+   `<button type="button" class="road-icon-button" data-road-setting="${field}" data-road-value="${escape(id)}" title="${escape(name)}" aria-label="${escape(name)}" aria-pressed="${id===value}" ${disabled}>${icon||roadToolIcon(roadSymbols[id])}</button>`).join('')}${field==='alignment'?`<button type="button" class="road-icon-button" data-road-setting="endTangent" title="曲线末端与附近道路切线对齐" aria-label="曲线末端与附近道路切线对齐" aria-pressed="${roadDrawing.endTangent}" ${disabled}>${roadToolIcon('M3 18Q5 4 17 9L27 11M16 4L27 11L15 18')}</button>`:''}</div></div>`;
+}
+function roadDrawingFields(templates,disabled){
+ const meters=[['length','锁定长度 m',1,SIZE],['radius','锁定半径 m',1,SIZE],['sweep','圆心角 °',-359.9,359.9]];
+ const dimensions=meters.filter(([key])=>drawingShape==='line'?key==='length':drawingShape==='road-arc'&&key!=='length')
+  .map(([key,labelText,min,max])=>{
+   const value=roadDrawing[key];
+   const display=value===null?'':key==='sweep'?Math.round(value*180/Math.PI*100)/100:value;
+   return `<label>${labelText}<input data-road-dimension="${key}" type="number" min="${min}" max="${max}" step="any" placeholder="随鼠标" value="${display}" ${disabled}></label>`;
+  }).join('');
+ const spec=roadDraftSpec(),preset=roadDrawing.template;
+ return `<div class="road-draw-options">
+  ${roadIconGroup('道路预置','template',templates.map(t=>[t.key,t.name+' · '+t.width+' m'+(t.attributes?'（Carto）':''),roadPresetIcon(t)]),preset.key,disabled)}
+  <p class="muted road-preset-summary">${preset.width} m · ${ROAD_DIRECTIONS.find(([id])=>id===preset.direction)?.[1]||''}${preset.lanes?' · '+preset.lanes+(['rail','metro'].includes(preset.type)?' 线':' 车道'):''}</p>
+  ${roadIconGroup('结构','structure',ROAD_STRUCTURES,spec.structure,disabled)}
+  ${roadIconGroup('道路对齐','alignment',roadAlignmentChoices,roadDrawing.alignment,disabled)}
+  <label class="inline-edit-field">分区格<select id="drawRoadSide" ${roadGridSides({...spec,zoningSide:'both'})==='none'?'disabled':disabled}>${options(ROAD_GRID_SIDES,roadGridSides(spec))}</select></label>
+  ${dimensions?`<div class="two-fields road-dimensions">${dimensions}</div>`:''}
+  <div class="road-draw-checks"><label class="check-row"><input id="drawRoadConnectSnap" type="checkbox" ${project.settings.editor.roadConnectSnap!==false?'checked':''} ${disabled}>吸附已有道路</label><label class="check-row"><input id="drawRoadCellSnap" type="checkbox" ${roadDrawing.cellSnap?'checked':''} ${disabled}>8 米步长</label>
+  <label class="check-row"><input id="drawRoadGrid" type="checkbox" ${project.settings.editor.roadGrid?'checked':''}>显示标准分区格</label></div>
+ </div>`;
 }
 function renderLayerProperties(host){
  if(groupForLayer(activeLayer.key)==='terrain'){renderTerrainProperties(host);return;}
- const key=activeLayer.key,e=project.settings.editor,isGroup=GROUPS.some(([id])=>id===key),group=groupForLayer(key),layer=e.layers[key],items=layerObjects(key).filter(f=>key!=='building:municipal'||!activeMunicipalClass||municipalClass(f)===activeMunicipalClass),style=key.startsWith('road:')&&key!=='road:interchange'?e.roadStyles[key.split(':')[1]]:null;
- const childKeys=isGroup?layerKeysForGroup(key):[],isLocked=isGroup?childKeys.every(k=>e.layers[k].locked):layer.locked;
- const visible=e.groups[group]!==false&&(isGroup||layer.visible)&&(key!=='building:municipal'||!activeMunicipalClass||municipalVisible(e,activeMunicipalClass));
+ const key=activeLayer.key,e=project.settings.editor,isGroup=GROUPS.some(([id])=>id===key),group=groupForLayer(key),members=roadCategoryLayers(key),layer=e.layers[members[0]],category=roadCategory(key),items=layerObjects(key).filter(f=>key!=='building:municipal'||!activeMunicipalClass||municipalClass(f)===activeMunicipalClass);
+ const childKeys=isGroup?navigationLayers(key):[],toggleKeys=isGroup?layerKeysForGroup(key):members;
+ const assetLayer=key.startsWith('building:')?key.split(':')[1]:null;
+ const assetTab=assetLayer?`<button id="layerAssetTab" type="button" aria-expanded="false" aria-controls="layerAssetShelf">${escape(activeMunicipalClass?MUNICIPAL_TYPES.find(([id])=>id===activeMunicipalClass)?.[1]||layerName(key):layerName(key))}资产</button>`:'';
+ const isLocked=toggleKeys.every(k=>e.layers[k].locked);
+ const visible=e.groups[group]!==false&&(isGroup||members.some(k=>e.layers[k].visible))&&(key!=='building:municipal'||!activeMunicipalClass||municipalVisible(e,activeMunicipalClass));
  const kind=drawingKind(),shapeOptions=drawingShapeOptions(kind);
- const drawControls=kind?`<div class="shape-draw-controls">${shapeOptions.length?`<div class="inline-edit-field"><label for="drawGeometry">绘制图形</label><select id="drawGeometry" ${isLocked?'disabled':''}>${options(shapeOptions,drawingShape)}</select></div>`:''}<button id="drawLayer" class="wide-button primary" ${isLocked?'disabled':''}>＋ ${tool===kind?'重新开始绘制':kind==='reference'?'添加参考点':'绘制新对象'}</button></div>`:'';
- host.innerHTML=`${layerPropertyTop(!isGroup&&key!=='reference:point'?layerName(group):'')}<h2 class="property-title">${escape(key==='building:municipal'&&activeMunicipalClass?MUNICIPAL_TYPES.find(([id])=>id===activeMunicipalClass)?.[1]:layerName(key))}<small class="layer-object-count">${items.length} 个对象</small></h2>
+ const templates=category?roadTemplates(key):[];
+ if(category&&!templates.some(t=>t.key===roadDrawing.template?.key))selectRoadPreset(defaultRoadPreset(key,templates));
+ const drawingBlocked=kind==='road'&&(e.layers['road:'+roadType].locked||!e.layers['road:'+roadType].visible);
+ const geometryControl=kind==='road'?roadIconGroup('道路画法','shape',shapeOptions,drawingShape,isLocked?'disabled':'')
+  :shapeOptions.length?`<div class="inline-edit-field"><label for="drawGeometry">绘制图形</label><select id="drawGeometry" ${isLocked?'disabled':''}>${options(shapeOptions,drawingShape)}</select></div>`:'';
+ const drawButton=kind?`<button id="drawLayer" class="primary" ${isLocked||drawingBlocked?'disabled':''}>${tool===kind?'重新绘制':kind==='reference'?'添加参考点':'绘制'}</button>`:'';
+ const drawControls=kind?`<div class="shape-draw-controls">${geometryControl}${kind==='road'?roadDrawingFields(templates,isLocked?'disabled':''):''}</div>`:'';
+ host.innerHTML=`${layerPropertyTop(!isGroup&&key!=='reference:point'?layerName(group):'',drawButton)}<h2 class="property-title">${escape(key==='building:municipal'&&activeMunicipalClass?MUNICIPAL_TYPES.find(([id])=>id===activeMunicipalClass)?.[1]:layerName(key))}<small class="layer-object-count">${items.length} 个对象</small></h2>
  ${scopeId?'<p class="scope-banner">正在立交框内细化 <button id="exitScope">退出范围</button></p>':''}
  <div class="layer-toggles layer-toggles-inline"><label class="check-row"><input id="layerVisibleEdit" type="checkbox" ${visible?'checked':''}>显示图层</label><label class="check-row"><input id="layerLock" type="checkbox" ${isLocked?'checked':''}>锁定图层</label>${layerLabelsToggleHtml(key)}</div>
- ${style?`<div class="structure-colors"><label>地面<input id="layerColorEdit" type="color" value="${style.color}" aria-label="地面颜色"></label><label>高架／桥梁<input id="layerElevatedColor" type="color" value="${style.elevatedColor}" aria-label="高架颜色"></label><label>隧道<input id="layerTunnelColor" type="color" value="${style.tunnelColor}" aria-label="隧道颜色"></label></div>${key==='road:rail'?'<p class="muted">连续黑轨＋白色内块；段长随路宽等比例变化，可在统一设定中调整。</p>':''}<div class="layer-road-dimensions"><label class="inline-edit-field">新建路宽<input id="layerWidthEdit" aria-label="新建路宽（米）" type="number" min="1" max="1000" value="${style.width}"></label><label class="inline-edit-field">新建走廊<input id="layerCorridorEdit" aria-label="新建走廊（米）" type="number" min="1" max="2000" value="${style.corridor}"></label></div>`:!isGroup&&key!=='zone'?`<label class="field-label" for="layerColorEdit">小类统一显示颜色</label><input id="layerColorEdit" type="color" value="${layer.color||defaultLayerColor(key)}">`:''}
+ ${!isGroup&&!category&&key!=='zone'?`<label class="field-label" for="layerColorEdit">小类统一显示颜色</label><input id="layerColorEdit" type="color" value="${layer.color||defaultLayerColor(key)}">`:''}
  ${key==='network'?widthModeField('layerWidthMode',e.widthMode)+'<p class="muted">按对象路宽（米）显示；缩小后细路会变细。概览模式仅增加最小可见宽度。</p>':''}${key==='route'?'<label class="field-label">运营线路宽度 (m)<input id="routeWidthEdit" type="number" min="0.25" max="6" step="0.25" value="'+e.routeWidth+'"></label><p class="muted">细线叠在路网之上，按米宽随比例缩放。</p>':''}${key==='zone'?`<div class="two-fields"><div><label class="field-label" for="newClass">新建区块大类</label><select id="newClass">${options(BLOCK_CLASSES,zoneClass)}</select></div><div><label class="field-label" for="newZoneType">详细用途</label><select id="newZoneType">${ZONES.map(([n,z])=>`<optgroup label="${n}">${options(z,zoneType)}</optgroup>`).join('')}</select></div></div><label class="range-row">图层透明度<input id="layerOpacityEdit" type="range" min="10" max="85" value="${project.settings.zoneOpacity}"><output id="layerOpacityValue">${project.settings.zoneOpacity}%</output></label>`:''}
  ${key.startsWith('building:')?`<label class="field-label" for="newBuildingGeometry">新建对象几何</label><select id="newBuildingGeometry">${options([['polygon','建筑轮廓（多边形）'],['point','POI 设施点位']],buildingGeometry)}</select>`:''}
  ${isGroup?`<div class="layer-subcategories">${childKeys.map(k=>`<button data-child-layer="${k}">${escape(layerName(k))} <small>${layerObjects(k).length}</small></button>`).join('')}</div>${key==='network'?'<label class="check-row"><input id="networkOutlinesToggle" type="checkbox" '+(e.networkOutlines!==false?'checked':'')+'>放大后显示导入路网轮廓</label><button id="layerNetworkSettings" class="wide-button">路网统一设定 ⚙</button>':''}`:drawControls}
- ${key==='building:municipal'?municipalControlsHtml():''}${isGroup&&['area','network','building','route'].includes(key)?groupPaletteHtml(key):''}${layerSchemaHtml(key)}<div class="object-list-heading"><span>对象列表</span><small>${items.length}</small></div><input id="objectSearch" type="text" aria-label="搜索当前图层对象" placeholder="按名称查找" value="${escape(listQuery)}">
- <div id="objectList"></div>`;
+ ${key==='building:municipal'?municipalControlsHtml():''}${isGroup&&['area','network','building','route'].includes(key)?groupPaletteHtml(key):''}${layerSchemaHtml(key)}<div class="object-list-heading"><span>对象列表 <small>${items.length}</small></span>${assetTab}</div><div id="layerObjectShelf"><input id="objectSearch" type="text" aria-label="搜索当前图层对象" placeholder="按名称查找" value="${escape(listQuery)}">
+ <div id="objectList"></div></div>${assetLayer?'<div id="layerAssetShelf" hidden></div>':''}`;
+ if(assetLayer){
+  const stateKey=key+(activeMunicipalClass||'');
+  const showAssets=()=>{
+   const show=expandedLayerAssets.has(stateKey);
+   $('layerAssetTab').setAttribute('aria-expanded',String(show));
+   $('layerObjectShelf').hidden=show;$('layerAssetShelf').hidden=!show;
+   if(show)renderLayerAssetShelf($('layerAssetShelf'),assetLayer,activeMunicipalClass);
+  };
+  $('layerAssetTab').onclick=()=>{
+   if(expandedLayerAssets.has(stateKey))expandedLayerAssets.delete(stateKey);else expandedLayerAssets.add(stateKey);
+   showAssets();
+  };
+  showAssets();
+ }
  if(key==='building:municipal')bindMunicipalControls(host);
  if($('backGroup'))$('backGroup').onclick=()=>activateLayer(activeMunicipalClass?'building:municipal':group);
- $('layerVisibleEdit').onchange=ev=>{checkpoint();if(key==='building:municipal'&&activeMunicipalClass)e.municipalVisibility[activeMunicipalClass]=ev.target.checked;else if(isGroup)e.groups[key]=ev.target.checked;else{layer.visible=ev.target.checked;if(ev.target.checked)e.groups[group]=true}changed()};
- $('layerLabelsVisible').onchange=ev=>{checkpoint();if(isGroup){e.groupLabels[key]=ev.target.checked;if(ev.target.checked&&!childKeys.some(k=>e.layers[k].labelsVisible))childKeys.forEach(k=>e.layers[k].labelsVisible=true);}else{layer.labelsVisible=ev.target.checked;if(ev.target.checked)e.groupLabels[group]=true;}changed();};
- $('layerLock').onchange=ev=>{checkpoint();if(isGroup)childKeys.forEach(k=>e.layers[k].locked=ev.target.checked);else layer.locked=ev.target.checked;changed()};
+ $('layerVisibleEdit').onchange=ev=>{checkpoint();if(key==='building:municipal'&&activeMunicipalClass)e.municipalVisibility[activeMunicipalClass]=ev.target.checked;else if(isGroup)e.groups[key]=ev.target.checked;else{members.forEach(k=>e.layers[k].visible=ev.target.checked);if(ev.target.checked)e.groups[group]=true}changed()};
+ $('layerLabelsVisible').onchange=ev=>{checkpoint();if(isGroup){e.groupLabels[key]=ev.target.checked;if(ev.target.checked&&!toggleKeys.some(k=>e.layers[k].labelsVisible))toggleKeys.forEach(k=>e.layers[k].labelsVisible=true);}else{members.forEach(k=>e.layers[k].labelsVisible=ev.target.checked);if(ev.target.checked)e.groupLabels[group]=true;}changed();};
+ $('layerLock').onchange=ev=>{checkpoint();toggleKeys.forEach(k=>e.layers[k].locked=ev.target.checked);changed()};
  bindGroupPalette(host);
  if($('drawLayer'))$('drawLayer').onclick=beginDrawing;
- if($('drawGeometry'))$('drawGeometry').onchange=ev=>{drawingShape=ev.target.value;if(tool===kind)beginDrawing();};
+ if($('drawGeometry'))$('drawGeometry').onchange=ev=>{drawingShape=ev.target.value;if(tool===kind)beginDrawing();else if(kind==='road')renderProperties();};
+ if(kind==='road'){
+  for(const section of host.querySelectorAll('[data-road-icons]')){
+   const caption=section.querySelector('[data-road-icon-label]');
+   const reset=()=>{caption.textContent=section.querySelector('[aria-pressed=true]')?.title||'';};
+   section.onpointerleave=reset;section.onfocusout=reset;
+   for(const button of section.querySelectorAll('[data-road-setting]')){
+    button.onpointerenter=button.onfocus=()=>{caption.textContent=button.title;};
+    button.onclick=()=>{
+     const {roadSetting,roadValue}=button.dataset;
+     if(roadSetting==='shape'){drawingShape=roadValue;beginDrawing();return;}
+     if(roadSetting==='template'){
+      const chosen=templates.find(t=>t.key===roadValue);
+      if(!chosen)return;
+      lastRoadPresets.set(key,chosen.key);selectRoadPreset(chosen);beginDrawing();return;
+     }
+     if(roadSetting==='endTangent')roadDrawing.endTangent=!roadDrawing.endTangent;
+     else if(roadSetting==='alignment'&&roadDrawing.alignment===roadValue){
+      roadDrawing.alignment='off';roadDrawing.endTangent=false;
+     }else roadDrawing[roadSetting]=roadValue;
+     hover=null;roadFeedback=null;renderDraft();renderProperties();
+    };
+   }
+  }
+  $('drawRoadSide').onchange=ev=>{roadDrawing.side=ev.target.value;renderDraft();};
+  $('drawRoadConnectSnap').onchange=ev=>{
+   project.settings.editor.roadConnectSnap=ev.target.checked;
+   roadSnap=null;snapPoint=null;roadFeedback=null;hover=null;renderDraft();persist();
+  };
+  $('drawRoadCellSnap').onchange=ev=>{roadDrawing.cellSnap=ev.target.checked;renderDraft();};
+  $('drawRoadGrid').onchange=ev=>setRoadGrid(ev.target.checked);
+  for(const input of host.querySelectorAll('[data-road-dimension]'))input.onchange=()=>{
+   const key=input.dataset.roadDimension,value=input.valueAsNumber;
+   if(!input.validity.valid||key==='sweep'&&value===0){toast('请检查输入的道路尺寸');renderProperties();return;}
+   roadDrawing[key]=Number.isNaN(value)?null:key==='sweep'?value*Math.PI/180:value;
+   renderDraft();
+  };
+ }
  if($('layerNetworkSettings'))$('layerNetworkSettings').onclick=openNetworkSettings;
  if($('layerWidthMode'))$('layerWidthMode').onchange=ev=>{checkpoint();e.widthMode=ev.target.value;changed();};
  if($('routeWidthEdit'))$('routeWidthEdit').onchange=ev=>{const next=structuredClone(project);next.settings.editor.routeWidth=Number(ev.target.value);try{const valid=prepareEditor(next);checkpoint();project=valid;changed();}catch(error){toast(error.message);renderProperties();}};
  if($('networkOutlinesToggle'))$('networkOutlinesToggle').onchange=ev=>{checkpoint();e.networkOutlines=ev.target.checked;changed();};
  for(const b of host.querySelectorAll('[data-child-layer]'))b.onclick=()=>activateLayer(b.dataset.childLayer);
- const saveStyle=()=>{const next=structuredClone(project),target=style?next.settings.editor.roadStyles[key.split(':')[1]]:next.settings.editor.layers[key];target.color=$('layerColorEdit').value;if(style){next.settings.editor.layers[key].color=target.color;target.elevatedColor=$('layerElevatedColor').value;target.tunnelColor=$('layerTunnelColor').value;target.width=Number($('layerWidthEdit').value);target.corridor=Number($('layerCorridorEdit').value)}try{const valid=prepareEditor(next);checkpoint();project=valid;buildLayers();changed()}catch(err){toast(err.message);renderProperties()}};
- for(const id of ['layerColorEdit','layerElevatedColor','layerTunnelColor','layerWidthEdit','layerCorridorEdit'])if($(id))$(id).onchange=saveStyle;
+ if($('layerColorEdit'))$('layerColorEdit').onchange=ev=>{checkpoint();layer.color=ev.target.value;buildLayers();changed();};
  if($('newClass'))$('newClass').onchange=ev=>zoneClass=ev.target.value;
  if($('newZoneType'))$('newZoneType').onchange=ev=>zoneType=ev.target.value;
  if($('newBuildingGeometry'))$('newBuildingGeometry').onchange=ev=>{
@@ -1882,6 +2582,37 @@ function assetThumbnail(a){
  const [w,d]=a.lot,ps=[[-w/2,-d/2],[w/2,d/2],...a.rings.flat()],xs=ps.map(p=>p[0]),ys=ps.map(p=>p[1]),x=Math.min(...xs),y=Math.min(...ys),width=Math.max(...xs)-x,height=Math.max(...ys)-y,pad=Math.max(width,height)*.07;
  return `<svg class="asset-thumbnail" viewBox="${x-pad} ${y-pad} ${width+pad*2} ${height+pad*2}" aria-label="${escape(a.name)}占地与建筑投影" role="img"><rect x="${-w/2}" y="${-d/2}" width="${w}" height="${d}" fill="#e9f0df" stroke="#9ab292" stroke-width=".7" vector-effect="non-scaling-stroke"/><path d="${a.rings.map(r=>pathData(r,true)).join(' ')}" fill="#4b8293" fill-rule="evenodd"/></svg>`;
 }
+function renderLayerAssetShelf(host,type,municipal){
+ const groupNames={basegame:'游戏本体',dlc:'DLC',official:'官方资产包','third-party':'第三方资产包'};
+ const assets=buildingPacksFor(project).flatMap(pack=>{
+  const group=pack.id==='blob'?'basegame':pack.builtinGroup==='dlc'?'dlc':
+   pack.builtinGroup==='official'||pack.assetGroup==='official'?'official':'third-party';
+  return pack.assets.filter(asset=>asset.type===type&&(group!=='third-party'||asset.catalogCategory||asset.type!=='other')&&
+   (!municipal||municipalClass({kind:'building',type,name:asset.name,attributes:{Asset:asset.code}})===municipal))
+    .map(asset=>({asset,pack,group}));
+ });
+ host.innerHTML=`<input class="layer-assets-search" type="search" placeholder="搜索本类资产" aria-label="搜索本类资产"><div class="layer-assets-list"></div>`;
+ const search=host.querySelector('input'),list=host.querySelector('.layer-assets-list');
+ let limit=8;
+ const show=()=>{
+  const query=search.value.trim().toLowerCase();
+  const filtered=assets.filter(({asset,pack})=>!query||[asset.name,asset.code,pack.name].join(' ').toLowerCase().includes(query));
+  const visible=Object.keys(groupNames).flatMap(group=>filtered.filter(item=>item.group===group).slice(0,limit));
+  list.innerHTML=Object.entries(groupNames).map(([group,title])=>{
+   const rows=visible.filter(entry=>entry.group===group);
+   return rows.length?`<h3>${title}</h3><div class="layer-asset-cards">${rows.map(item=>
+    `<button type="button" data-layer-asset="${visible.indexOf(item)}" title="${escape(item.asset.name)}"><span>${assetThumbnail(item.asset)}</span><strong>${escape(item.asset.name)}</strong><small>${escape(item.pack.name)}</small></button>`).join('')}</div>`:'';
+  }).join('')+(filtered.length>limit?`<button type="button" class="wide-button layer-assets-more">显示更多（${visible.length}/${filtered.length}）</button>`:'')+
+   (!filtered.length?'<p class="muted">本类暂无匹配资产。</p>':'');
+  list.querySelectorAll('[data-layer-asset]').forEach(button=>button.onclick=()=>{
+   const {pack,asset}=visible[Number(button.dataset.layerAsset)];
+   startAssetPlacement(pack,asset);
+  });
+  const more=list.querySelector('.layer-assets-more');
+  if(more)more.onclick=()=>{limit+=8;show();};
+ };
+ search.oninput=()=>{limit=8;show();};show();
+}
 function assetCapacityRows(a){
  const count=n=>Number.isSafeInteger(n)&&n>=0?`${n} 人`:'';
  return `<div class="asset-capacity-metrics" aria-label="源资产人数上限" title="仅显示资产包明确提供的人数上限；未提供则留空"><div><span>最大住宅人口</span><strong data-capacity="residents">${count(a.maxResidents)}</strong></div><div><span>最大雇佣人口</span><strong data-capacity="employees">${count(a.maxEmployees)}</strong></div></div>`;
@@ -2058,7 +2789,7 @@ function bindGroupPalette(host){
 }
 
 function layerLabelsToggleHtml(key){
- const e=project.settings.editor,isGroup=GROUPS.some(([id])=>id===key),checked=isGroup?e.groupLabels[key]!==false:e.layers[key]?.labelsVisible!==false;
+ const e=project.settings.editor,isGroup=GROUPS.some(([id])=>id===key),checked=isGroup?e.groupLabels[key]!==false:roadCategoryLayers(key).some(k=>e.layers[k]?.labelsVisible);
  const hint=project.settings.notesVisible===false?'编辑菜单中的“显示名称与标签”总开关已关闭':!isGroup&&e.groupLabels[groupForLayer(key)]===false?'所属大类的名称和标签已关闭':'显示名称和标签';
  return `<label class="check-row" title="${hint}"><input id="layerLabelsVisible" type="checkbox" ${checked?'checked':''}>显示名称和标签</label>`;
 }
@@ -2077,20 +2808,25 @@ function renderOriginControls(host,f){
  const carto=originForFeature(f)==='carto',box=document.createElement('div'),reason=editBlockReason(f);
  const reference=f.kind==='reference';
  if(reference&&!reason)return;
+ if(f.kind==='road'&&!carto&&!reason)return;
  box.className='object-origin';
  const layerSwitch=inEditLayer(f)?'':`<button id="switchEditLayer" class="wide-button">切换到对象所在图层</button>`;
  const canSetStatus=!reason||f.planningStatus==='built'&&inEditLayer(f)&&!locked(f);
- box.innerHTML=(reason?`<p class="muted">只读 · ${escape(reason)}</p>${layerSwitch}`:'')+(reference?'':carto?`<strong>Carto 游戏现状</strong><p class="muted">更新 Carto 时，此对象会被替换。要保留设计改动，可复制为手绘规划。</p><button id="copyToPlanning" class="wide-button" ${inEditLayer(f)?'':'disabled'}>复制为手绘规划</button>`:`<strong>手绘规划</strong><label class="check-row"><input id="planningBuilt" type="checkbox" ${f.planningStatus==='built'?'checked':''} ${canSetStatus?'':'disabled'}>已在游戏中实施</label><p class="muted">已实施对象默认从地图隐藏，可从图层对象列表找到。</p>`);
+ if(carto&&f.kind==='road'){
+  box.classList.add('road-origin');
+  box.innerHTML='<strong>Carto 游戏现状</strong><button id="copyToPlanning">复制为手绘规划</button>';
+  if(reason)box.title=reason;
+ }else box.innerHTML=(reason?`<p class="muted">只读 · ${escape(reason)}</p>${layerSwitch}`:'')+(reference||f.kind==='road'?'':carto?`<strong>Carto 游戏现状</strong><p class="muted">更新 Carto 时，此对象会被替换。要保留设计改动，可复制为手绘规划。</p><button id="copyToPlanning" class="wide-button" ${inEditLayer(f)?'':'disabled'}>复制为手绘规划</button>`:`<strong>手绘规划</strong><label class="check-row"><input id="planningBuilt" type="checkbox" ${f.planningStatus==='built'?'checked':''} ${canSetStatus?'':'disabled'}>已在游戏中实施</label><p class="muted">已实施对象默认从地图隐藏，可从图层对象列表找到。</p>`);
  host.prepend(box);
  if($('switchEditLayer'))$('switchEditLayer').onclick=()=>{
   const key=layerKey(f);if(!project.settings.editor.layers[key])return;
   expandLayerGroup(groupForLayer(key));activateLayer(key,'manual',municipalClass(f));selectFeature(f);
  };
  if(carto)$('copyToPlanning').onclick=()=>{
-  if(!inEditLayer(f))return;
+  if(!inEditLayer(f)){if(f.kind!=='road')return;expandLayerGroup('network');activateLayer(layerKey(f));}
   try{const result=copyAsPlanning(project,f.id);checkpoint();project=result.project;selected=result.selectedId;selectedGroup=null;selectedNode=null;buildLayers();changed();toast('已复制为手绘规划，后续更新 Carto 不会覆盖此副本');}catch(error){toast(error.message);}
  };
- else if(!reference)$('planningBuilt').onchange=e=>{if(!canSetStatus)return;checkpoint(featureHistorySnapshot(project,f.id));f.planningStatus=e.target.checked?'built':'planned';changed();};
+ else if($('planningBuilt'))$('planningBuilt').onchange=e=>{if(!canSetStatus)return;checkpoint(featureHistorySnapshot(project,f.id));f.planningStatus=e.target.checked?'built':'planned';changed();};
 }
 async function exportPlanningLayer(){
  if(basePlanningState)return exportVisiblePlanningWorkspace();
@@ -2140,12 +2876,13 @@ function paintDragPreview(){
  const host=$('editShapes');host.replaceChildren();const preview=node('g',{'pointer-events':'none','data-drag-preview':f.id},host),poly=isPolygonFeature(f);
  if(f.kind==='road'||f.kind==='route'){
   const style=networkDisplay(f,project.settings.editor,view.scale),d=featurePath(f,poly);
+  if(f.kind==='road')previewRoadGrid(f,preview);
   node('path',{d,fill:poly?style.color:'none',stroke:'#fff','stroke-width':style.width+4/view.scale,'stroke-opacity':.8,'stroke-linecap':'round','stroke-linejoin':'round'},preview);
   if(style.edgeWidth)node('path',{d,fill:'none',stroke:style.edgeColor,'stroke-width':style.width,'stroke-linecap':'round','stroke-linejoin':'round'},preview);
   node('path',{d,fill:poly?style.color:'none',stroke:style.color,'stroke-width':Math.max(.1,style.width-2*style.edgeWidth),'stroke-linecap':'round','stroke-linejoin':'round'},preview);
  }else if(f.geometryType==='point')node('circle',{cx:f.points[0][0],cy:f.points[0][1],screen:{r:6},fill:featureDisplayColor(project,f)},preview);
  else node('path',{d:featurePath(f,true),fill:featureDisplayColor(project,f),'fill-rule':'evenodd','fill-opacity':.35,stroke:'#276554','stroke-width':2,'vector-effect':'non-scaling-stroke'},preview);
- if(f.shape)drawGeometryGuides(editorShape(f.shape.type,f.shape.controls,poly),preview);
+ if(f.shape)drawGeometryGuides(editorShape(f.shape.type,f.shape.controls,poly,f.shape),preview);
  else if(!f.assetPlacement)for(const [partIndex,points]of geometryParts(f).entries())for(const [index,p]of points.entries()){
   const active=partIndex===selectedNode?.partIndex&&index===selectedNode?.index;
   node('circle',{cx:p[0],cy:p[1],screen:{r:active?6:4},fill:'#fff',stroke:'#276554','stroke-width':1.5,'vector-effect':'non-scaling-stroke'},preview);
